@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+// VitaGS Textured MODULATE Alpha-Test Fragment Shader
+
+float4 main(
+    float2 v_uv    : TEXCOORD0,
+    float4 v_color : COLOR0,
+    float  v_fog   : TEXCOORD1,
+    uniform sampler2D u_tex : TEXUNIT0,
+    uniform float4 u_fog_col,
+    uniform float4 u_gs_params,
+    uniform float4 u_atest
+) : COLOR {
+    float4 tc = tex2D(u_tex, v_uv);
+    float raw_a = (u_gs_params.y > 0.5f) ? saturate(tc.a * v_color.a * 1.9921875f) : v_color.a;
+
+    float ref = u_atest.y;
+    int op = (int)(u_atest.x + 0.5f);
+    bool alpha_ok = true;
+    if (op == 0)      alpha_ok = false;
+    else if (op == 2) alpha_ok = (raw_a < ref - 0.001f);
+    else if (op == 3) alpha_ok = (raw_a <= ref + 0.001f);
+    else if (op == 4) alpha_ok = (abs(raw_a - ref) <= 0.002f);
+    else if (op == 5) alpha_ok = (raw_a >= ref - 0.001f);
+    else if (op == 6) alpha_ok = (raw_a > ref + 0.001f);
+    else if (op == 7) alpha_ok = (abs(raw_a - ref) > 0.002f);
+    if (!alpha_ok) discard;
+
+    float3 rgb = saturate(tc.rgb * v_color.rgb * 1.9921875f);
+    if (u_fog_col.w > 0.5f) {
+        rgb = lerp(u_fog_col.rgb, rgb, v_fog);
+    }
+    float out_a = (u_gs_params.w >= 0.0f) ? u_gs_params.w : saturate(raw_a * u_gs_params.z);
+    return float4(rgb, out_a);
+}

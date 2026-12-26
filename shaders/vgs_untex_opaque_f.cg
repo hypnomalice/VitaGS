@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT
+// VitaGS Untextured Opaque Fragment Shader (zero discard -> full SGX543 Early-Z/HSR)
+
+float4 main(
+    float2 v_uv    : TEXCOORD0,
+    float4 v_color : COLOR0,
+    float  v_fog   : TEXCOORD1,
+    uniform float4 u_fog_col,
+    uniform float4 u_gs_params
+) : COLOR {
+    float3 rgb = v_color.rgb;
+    if (u_fog_col.w > 0.5f) {
+        rgb = lerp(u_fog_col.rgb, rgb, v_fog);
+    }
+    float out_a = (u_gs_params.w >= 0.0f) ? u_gs_params.w : saturate(v_color.a * u_gs_params.z);
+    return float4(rgb, out_a);
+}

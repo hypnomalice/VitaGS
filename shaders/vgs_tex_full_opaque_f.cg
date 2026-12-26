@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT
+// VitaGS Full PS2 GS Textured Opaque Fragment Shader (TFX + REGION_CLAMP/REPEAT, zero discard)
+
+float4 main(
+    float2 v_uv    : TEXCOORD0,
+    float4 v_color : COLOR0,
+    float  v_fog   : TEXCOORD1,
+    uniform sampler2D u_tex : TEXUNIT0,
+    uniform float4 u_fog_col,
+    uniform float4 u_gs_params,
+    uniform float4 u_clamp_mode,
+    uniform float4 u_clamp_rect
+) : COLOR {
+    float2 uv = v_uv;
+    int wms = (int)(u_clamp_mode.x + 0.5f);
+    int wmt = (int)(u_clamp_mode.y + 0.5f);
+
+    if (wms == 2) {
+        float px = clamp(uv.x * u_clamp_mode.z, u_clamp_rect.x + 0.5f, u_clamp_rect.y + 0.5f);
+        uv.x = px / u_clamp_mode.z;
+    } else if (wms == 3) {
+        float span = max(u_clamp_rect.x + 1.0f, 1.0f);
+        float px = uv.x * u_clamp_mode.z;
+        uv.x = (px - floor(px / span) * span + u_clamp_rect.y) / u_clamp_mode.z;
+    }
+
+    if (wmt == 2) {
+        float py = clamp(uv.y * u_clamp_mode.w, u_clamp_rect.z + 0.5f, u_clamp_rect.w + 0.5f);
+        uv.y = py / u_clamp_mode.w;
+    } else if (wmt == 3) {
+        float span = max(u_clamp_rect.z + 1.0f, 1.0f);
+        float py = uv.y * u_clamp_mode.w;
+        uv.y = (py - floor(py / span) * span + u_clamp_rect.w) / u_clamp_mode.w;
+    }
+
+    float4 tc = tex2D(u_tex, uv);
+    int tfx = (int)(u_gs_params.x + 0.5f);
+    bool tcc_rgba = (u_gs_params.y > 0.5f);
+
+    float3 rgb;
+    float raw_a;
+    if (tfx == 1) {
+        // DECAL
+        rgb   = tc.rgb;
+        raw_a = tcc_rgba ? tc.a : v_color.a;
+    } else if (tfx == 2) {
+        // HIGHLIGHT
+        rgb   = saturate(tc.rgb * v_color.rgb * 1.9921875f + v_color.aaa);
+        raw_a = tcc_rgba ? saturate(tc.a * v_color.a * 1.9921875f) : v_color.a;
+    } else if (tfx == 3) {
+        // HIGHLIGHT2
+        rgb   = saturate(tc.rgb * v_color.rgb * 1.9921875f + v_color.aaa);
+        raw_a = tcc_rgba ? tc.a : v_color.a;
+    } else {
+        // MODULATE
+        rgb   = saturate(tc.rgb * v_color.rgb * 1.9921875f);
+        raw_a = tcc_rgba ? saturate(tc.a * v_color.a * 1.9921875f) : v_color.a;
+    }
+
+    if (u_fog_col.w > 0.5f) {
+        rgb = lerp(u_fog_col.rgb, rgb, v_fog);
+    }
+    float out_a = (u_gs_params.w >= 0.0f) ? u_gs_params.w : saturate(raw_a * u_gs_params.z);
+    return float4(rgb, out_a);
+}

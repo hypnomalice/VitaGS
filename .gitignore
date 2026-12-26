@@ -1,0 +1,11 @@
+build/
+build-*/
+*.o
+*.a
+*.elf
+*.velf
+*.vpk
+*.gxp
+*.bmp
+*.log
+.DS_Store

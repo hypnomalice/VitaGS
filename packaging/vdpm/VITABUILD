@@ -1,0 +1,28 @@
+pkgname=vitags
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Clean-room MIT-licensed PS2 Graphics Synthesizer (GS/GIF/VIF) translation library built on VitaGXM"
+arch=('vita')
+url="https://github.com/hypnomalice/VitaGS"
+license=('MIT')
+depends=('vitagxm')
+options=('staticlibs')
+source=("https://github.com/hypnomalice/VitaGS/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "VitaGS-${pkgver}"
+  mkdir -p build && cd build
+  cmake .. \
+    -DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
+    -DCMAKE_INSTALL_PREFIX="${prefix}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DVITAGS_BUILD_EXAMPLES=OFF
+  make -j"$(nproc)"
+}
+
+package() {
+  cd "VitaGS-${pkgver}/build"
+  make DESTDIR="${pkgdir}" install
+  install -Dm644 ../LICENSE "${pkgdir}${prefix}/share/licenses/${pkgname}/LICENSE"
+}

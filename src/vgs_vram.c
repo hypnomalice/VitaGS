@@ -1,0 +1,522 @@
+/* SPDX-License-Identifier: MIT */
+#include "vgs_internal.h"
+#include <string.h>
+
+/* =========================================================================
+ * PS2 GS Page / Block / Column Swizzle Tables
+ * ========================================================================= */
+
+static const uint8_t kBlock32[4][8] = {
+    {  0,  1,  4,  5, 16, 17, 20, 21 },
+    {  2,  3,  6,  7, 18, 19, 22, 23 },
+    {  8,  9, 12, 13, 24, 25, 28, 29 },
+    { 10, 11, 14, 15, 26, 27, 30, 31 }
+};
+
+static const uint8_t kColWord32[2][8] = {
+    {  0,  1,  4,  5,  8,  9, 12, 13 },
+    {  2,  3,  6,  7, 10, 11, 14, 15 }
+};
+
+static const uint8_t kBlock16[8][4] = {
+    {  0,  2,  8, 10 },
+    {  1,  3,  9, 11 },
+    {  4,  6, 12, 14 },
+    {  5,  7, 13, 15 },
+    { 16, 18, 24, 26 },
+    { 17, 19, 25, 27 },
+    { 20, 22, 28, 30 },
+    { 21, 23, 29, 31 }
+};
+
+static const uint8_t kBlock16S[8][4] = {
+    {  0,  2, 16, 18 },
+    {  1,  3, 17, 19 },
+    {  8, 10, 24, 26 },
+    {  9, 11, 25, 27 },
+    {  4,  6, 20, 22 },
+    {  5,  7, 21, 23 },
+    { 12, 14, 28, 30 },
+    { 13, 15, 29, 31 }
+};
+
+static const uint8_t kColHalf16[2][16] = {
+    {  0,  1,  4,  5,  8,  9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29 },
+    {  2,  3,  6,  7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31 }
+};
+
+static const uint8_t kColByte8[4][16] = {
+    {  0,  1,  4,  5,  8,  9, 12, 13, 32, 33, 36, 37, 40, 41, 44, 45 },
+    {  2,  3,  6,  7, 10, 11, 14, 15, 34, 35, 38, 39, 42, 43, 46, 47 },
+    { 16, 17, 20, 21, 24, 25, 28, 29, 48, 49, 52, 53, 56, 57, 60, 61 },
+    { 18, 19, 22, 23, 26, 27, 30, 31, 50, 51, 54, 55, 58, 59, 62, 63 }
+};
+
+static inline uint32_t vgs_page_stride_64(uint32_t bw) {
+    return (bw == 0u) ? 1u : bw;
+}
+
+static inline uint32_t vgs_page_stride_128(uint32_t bw) {
+    uint32_t p = (bw + 1u) >> 1;
+    return (p == 0u) ? 1u : p;
+}
+
+uint8_t *vgs_vram_ptr(void) {
+    return g_vgs.vram;
+}
+
+uint32_t vgs_vram_generation(void) {
+    return g_vgs.vram_gen;
+}
+
+uint32_t vgs_vram_addr_ct32(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
+    uint32_t page = (x >> 6) + (y >> 5) * vgs_page_stride_64(bw);
+    uint32_t blk  = kBlock32[(y >> 3) & 3u][(x >> 3) & 7u];
+    uint32_t col  = (y >> 1) & 3u;
+    uint32_t word = kColWord32[y & 1u][x & 7u];
+    uint32_t addr = (((bp + page * 32u + blk) * 64u) + col * 16u + word) * 4u;
+    return addr & (VGS_VRAM_BYTES - 1u);
+}
+
+uint32_t vgs_vram_addr_ct16(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
+    uint32_t page = (x >> 6) + (y >> 6) * vgs_page_stride_64(bw);
+    uint32_t blk  = kBlock16[(y >> 3) & 7u][(x >> 4) & 3u];
+    uint32_t col  = (y >> 1) & 3u;
+    uint32_t half = kColHalf16[y & 1u][x & 15u];
+    uint32_t addr = (((bp + page * 32u + blk) * 128u) + col * 32u + half) * 2u;
+    return addr & (VGS_VRAM_BYTES - 1u);
+}
+
+uint32_t vgs_vram_addr_ct16s(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
+    uint32_t page = (x >> 6) + (y >> 6) * vgs_page_stride_64(bw);
+    uint32_t blk  = kBlock16S[(y >> 3) & 7u][(x >> 4) & 3u];
+    uint32_t col  = (y >> 1) & 3u;
+    uint32_t half = kColHalf16[y & 1u][x & 15u];
+    uint32_t addr = (((bp + page * 32u + blk) * 128u) + col * 32u + half) * 2u;
+    return addr & (VGS_VRAM_BYTES - 1u);
+}
+
+uint32_t vgs_vram_addr_t8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
+    uint32_t page = (x >> 7) + (y >> 6) * vgs_page_stride_128(bw);
+    uint32_t blk  = kBlock32[(y >> 4) & 3u][(x >> 4) & 7u];
+    uint32_t col  = (y >> 2) & 3u;
+    uint32_t cx   = (x & 15u) ^ ((col & 1u) ? 8u : 0u);
+    uint32_t off  = kColByte8[y & 3u][cx];
+    uint32_t addr = ((bp + page * 32u + blk) * 256u) + col * 64u + off;
+    return addr & (VGS_VRAM_BYTES - 1u);
+}
+
+uint32_t vgs_vram_addr_t4_nibble(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {
+    uint32_t page = (x >> 7) + (y >> 7) * vgs_page_stride_128(bw);
+    uint32_t blk  = kBlock16[(y >> 4) & 7u][(x >> 5) & 3u];
+    uint32_t col  = (y >> 2) & 3u;
+    uint32_t cx   = (x & 31u) ^ ((col & 1u) ? 16u : 0u);
+    uint32_t byte_off = kColByte8[y & 3u][cx >> 1];
+    uint32_t nibble_idx = (((bp + page * 32u + blk) * 256u + col * 64u + byte_off) * 2u) | (cx & 1u);
+    return nibble_idx & ((VGS_VRAM_BYTES * 2u) - 1u);
+}
+
+static inline uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+
+static inline void write_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+uint32_t vgs_vram_read_pixel(const uint8_t *vram, uint32_t bp, uint32_t bw,
+                             VgsPsm psm, uint32_t x, uint32_t y) {
+    if (!vram) return 0u;
+    switch (psm) {
+        case VGS_PSM_CT32:
+        case VGS_PSM_Z32:
+            return read_u32_le(vram + vgs_vram_addr_ct32(bp, bw, x, y));
+        case VGS_PSM_CT24:
+        case VGS_PSM_Z24:
+            return read_u32_le(vram + vgs_vram_addr_ct32(bp, bw, x, y)) & 0x00FFFFFFu;
+        case VGS_PSM_CT16:
+        case VGS_PSM_Z16:
+            return read_u16_le(vram + vgs_vram_addr_ct16(bp, bw, x, y));
+        case VGS_PSM_CT16S:
+        case VGS_PSM_Z16S:
+            return read_u16_le(vram + vgs_vram_addr_ct16s(bp, bw, x, y));
+        case VGS_PSM_T8:
+            return vram[vgs_vram_addr_t8(bp, bw, x, y)];
+        case VGS_PSM_T4: {
+            uint32_t nib = vgs_vram_addr_t4_nibble(bp, bw, x, y);
+            uint8_t b = vram[nib >> 1];
+            return (nib & 1u) ? (uint32_t)(b >> 4) : (uint32_t)(b & 0x0Fu);
+        }
+        case VGS_PSM_T8H:
+            return (read_u32_le(vram + vgs_vram_addr_ct32(bp, bw, x, y)) >> 24) & 0xFFu;
+        case VGS_PSM_T4HL:
+            return (read_u32_le(vram + vgs_vram_addr_ct32(bp, bw, x, y)) >> 24) & 0x0Fu;
+        case VGS_PSM_T4HH:
+            return (read_u32_le(vram + vgs_vram_addr_ct32(bp, bw, x, y)) >> 28) & 0x0Fu;
+        default:
+            return 0u;
+    }
+}
+
+void vgs_vram_write_pixel(uint8_t *vram, uint32_t bp, uint32_t bw,
+                          VgsPsm psm, uint32_t x, uint32_t y, uint32_t val) {
+    if (!vram) return;
+    switch (psm) {
+        case VGS_PSM_CT32:
+        case VGS_PSM_Z32:
+            write_u32_le(vram + vgs_vram_addr_ct32(bp, bw, x, y), val);
+            break;
+        case VGS_PSM_CT24:
+        case VGS_PSM_Z24: {
+            uint8_t *p = vram + vgs_vram_addr_ct32(bp, bw, x, y);
+            uint32_t old = read_u32_le(p);
+            write_u32_le(p, (old & 0xFF000000u) | (val & 0x00FFFFFFu));
+            break;
+        }
+        case VGS_PSM_CT16:
+        case VGS_PSM_Z16:
+            write_u16_le(vram + vgs_vram_addr_ct16(bp, bw, x, y), (uint16_t)val);
+            break;
+        case VGS_PSM_CT16S:
+        case VGS_PSM_Z16S:
+            write_u16_le(vram + vgs_vram_addr_ct16s(bp, bw, x, y), (uint16_t)val);
+            break;
+        case VGS_PSM_T8:
+            vram[vgs_vram_addr_t8(bp, bw, x, y)] = (uint8_t)(val & 0xFFu);
+            break;
+        case VGS_PSM_T4: {
+            uint32_t nib = vgs_vram_addr_t4_nibble(bp, bw, x, y);
+            uint8_t *p = &vram[nib >> 1];
+            if (nib & 1u) {
+                *p = (uint8_t)((*p & 0x0Fu) | ((val & 0x0Fu) << 4));
+            } else {
+                *p = (uint8_t)((*p & 0xF0u) | (val & 0x0Fu));
+            }
+            break;
+        }
+        case VGS_PSM_T8H: {
+            uint8_t *p = vram + vgs_vram_addr_ct32(bp, bw, x, y);
+            uint32_t old = read_u32_le(p);
+            write_u32_le(p, (old & 0x00FFFFFFu) | ((val & 0xFFu) << 24));
+            break;
+        }
+        case VGS_PSM_T4HL: {
+            uint8_t *p = vram + vgs_vram_addr_ct32(bp, bw, x, y);
+            uint32_t old = read_u32_le(p);
+            write_u32_le(p, (old & 0xF0FFFFFFu) | ((val & 0x0Fu) << 24));
+            break;
+        }
+        case VGS_PSM_T4HH: {
+            uint8_t *p = vram + vgs_vram_addr_ct32(bp, bw, x, y);
+            uint32_t old = read_u32_le(p);
+            write_u32_le(p, (old & 0x0FFFFFFFu) | ((val & 0x0Fu) << 28));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+VgsResult vgs_vram_upload_rect(uint8_t *vram, uint32_t dbp, uint32_t dbw, VgsPsm dpsm,
+                               uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                               const void *src, size_t src_bytes) {
+    if (!vram || !src || rrw == 0u || rrh == 0u) return VGS_ERR_INVALID_ARG;
+    const uint8_t *in = (const uint8_t *)src;
+    size_t pos = 0;
+
+    for (uint32_t y = 0; y < rrh; ++y) {
+        for (uint32_t x = 0; x < rrw; ++x) {
+            uint32_t px = 0;
+            switch (dpsm) {
+                case VGS_PSM_CT32:
+                case VGS_PSM_Z32:
+                    if (pos + 4u > src_bytes) return VGS_OK;
+                    px = read_u32_le(in + pos);
+                    pos += 4u;
+                    break;
+                case VGS_PSM_CT24:
+                case VGS_PSM_Z24:
+                    if (pos + 3u > src_bytes) return VGS_OK;
+                    px = (uint32_t)in[pos] | ((uint32_t)in[pos + 1u] << 8) | ((uint32_t)in[pos + 2u] << 16);
+                    pos += 3u;
+                    break;
+                case VGS_PSM_CT16:
+                case VGS_PSM_CT16S:
+                case VGS_PSM_Z16:
+                case VGS_PSM_Z16S:
+                    if (pos + 2u > src_bytes) return VGS_OK;
+                    px = read_u16_le(in + pos);
+                    pos += 2u;
+                    break;
+                case VGS_PSM_T8:
+                case VGS_PSM_T8H:
+                    if (pos + 1u > src_bytes) return VGS_OK;
+                    px = in[pos++];
+                    break;
+                case VGS_PSM_T4:
+                case VGS_PSM_T4HL:
+                case VGS_PSM_T4HH: {
+                    size_t pixel_idx = (size_t)y * rrw + x;
+                    size_t byte_idx = pixel_idx >> 1;
+                    if (byte_idx >= src_bytes) return VGS_OK;
+                    px = (pixel_idx & 1u) ? (uint32_t)(in[byte_idx] >> 4) : (uint32_t)(in[byte_idx] & 0x0Fu);
+                    break;
+                }
+                default:
+                    return VGS_ERR_UNSUPPORTED;
+            }
+            vgs_vram_write_pixel(vram, dbp, dbw, dpsm, dsax + x, dsay + y, px);
+        }
+    }
+    return VGS_OK;
+}
+
+VgsResult vgs_vram_copy_local(uint8_t *vram,
+                              uint32_t sbp, uint32_t sbw, VgsPsm spsm,
+                              uint32_t ssax, uint32_t ssay,
+                              uint32_t dbp, uint32_t dbw, VgsPsm dpsm,
+                              uint32_t dsax, uint32_t dsay,
+                              uint32_t rrw, uint32_t rrh, uint8_t dir) {
+    if (!vram || rrw == 0u || rrh == 0u) return VGS_ERR_INVALID_ARG;
+    bool rev_x = (dir & 1u) != 0u;
+    bool rev_y = (dir & 2u) != 0u;
+    for (uint32_t iy = 0; iy < rrh; ++iy) {
+        uint32_t y = rev_y ? (rrh - 1u - iy) : iy;
+        for (uint32_t ix = 0; ix < rrw; ++ix) {
+            uint32_t x = rev_x ? (rrw - 1u - ix) : ix;
+            uint32_t val = vgs_vram_read_pixel(vram, sbp, sbw, spsm, ssax + x, ssay + y);
+            vgs_vram_write_pixel(vram, dbp, dbw, dpsm, dsax + x, dsay + y, val);
+        }
+    }
+    return VGS_OK;
+}
+
+static inline uint32_t expand_ct16_to_rgba8(uint16_t c, const VgsTexa *texa) {
+    uint32_t r5 = c & 0x1Fu;
+    uint32_t g5 = (c >> 5) & 0x1Fu;
+    uint32_t b5 = (c >> 10) & 0x1Fu;
+    uint32_t a1 = (c >> 15) & 1u;
+    uint32_t r = (r5 << 3) | (r5 >> 2);
+    uint32_t g = (g5 << 3) | (g5 >> 2);
+    uint32_t b = (b5 << 3) | (b5 >> 2);
+    uint32_t a;
+    if (a1) {
+        a = texa ? texa->ta1 : 0x80u;
+    } else if (texa && texa->aem && r5 == 0u && g5 == 0u && b5 == 0u) {
+        a = 0u;
+    } else {
+        a = texa ? texa->ta0 : 0x00u;
+    }
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+static inline uint32_t expand_ct24_to_rgba8(uint32_t rgb, const VgsTexa *texa) {
+    uint32_t rgb24 = rgb & 0x00FFFFFFu;
+    uint32_t a;
+    if (texa && texa->aem && rgb24 == 0u) {
+        a = 0u;
+    } else {
+        a = texa ? texa->ta0 : 0x80u;
+    }
+    return rgb24 | (a << 24);
+}
+
+static inline uint32_t csm1_swizzle_index(uint32_t i) {
+    uint32_t mid = i & 0x18u;
+    if (mid == 0x08u) return i + 8u;
+    if (mid == 0x10u) return i - 8u;
+    return i;
+}
+
+void vgs_vram_decode_clut(const uint8_t *vram, const VgsTex0 *tex0, const VgsTexa *texa,
+                          uint32_t out_clut_rgba[256]) {
+    if (!vram || !tex0 || !out_clut_rgba) return;
+    bool is_4bit = (tex0->psm == VGS_PSM_T4 || tex0->psm == VGS_PSM_T4HL || tex0->psm == VGS_PSM_T4HH);
+    uint32_t entries = is_4bit ? 16u : 256u;
+    VgsPsm cpsm = tex0->cpsm;
+    if (cpsm != VGS_PSM_CT32 && cpsm != VGS_PSM_CT16 && cpsm != VGS_PSM_CT16S) {
+        cpsm = VGS_PSM_CT32;
+    }
+
+    for (uint32_t i = 0; i < entries; ++i) {
+        uint32_t sx, sy;
+        if (tex0->csm == 0u) {
+            /* CSM1 layout in VRAM:
+             * - T8 (256 colors): 16x16 grid with 32-entry middle-block swap ([8..15] <-> [16..23])
+             * - T4 (16 colors):  8x2 grid (CSA offsets by 16 entries when using shared 256-entry CLUT) */
+            if (is_4bit && tex0->csa == 0u) {
+                sx = i & 7u;
+                sy = i >> 3;
+            } else {
+                uint32_t idx = csm1_swizzle_index((i + (uint32_t)tex0->csa * 16u) & 0xFFu);
+                sx = idx & 15u;
+                sy = idx >> 4;
+            }
+        } else {
+            /* CSM2: linear horizontal strip starting at CBP (width = entries) */
+            uint32_t idx = i + (uint32_t)tex0->csa * 16u;
+            sx = idx;
+            sy = 0u;
+        }
+        uint32_t raw = vgs_vram_read_pixel(vram, tex0->cbp, 1u, cpsm, sx, sy);
+        if (cpsm == VGS_PSM_CT32) {
+            out_clut_rgba[i] = raw;
+        } else {
+            out_clut_rgba[i] = expand_ct16_to_rgba8((uint16_t)raw, texa);
+        }
+    }
+    if (is_4bit) {
+        for (uint32_t i = 16u; i < 256u; ++i) {
+            out_clut_rgba[i] = out_clut_rgba[i & 15u];
+        }
+    }
+}
+
+VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const VgsTexa *texa,
+                                uint32_t *out_rgba) {
+    if (!vram || !tex0 || !out_rgba) return VGS_ERR_INVALID_ARG;
+    uint32_t tw = tex0->tw > 10u ? 10u : tex0->tw;
+    uint32_t th = tex0->th > 10u ? 10u : tex0->th;
+    uint32_t w = 1u << tw;
+    uint32_t h = 1u << th;
+
+    bool paletted = (tex0->psm == VGS_PSM_T8 || tex0->psm == VGS_PSM_T4 ||
+                     tex0->psm == VGS_PSM_T8H || tex0->psm == VGS_PSM_T4HL ||
+                     tex0->psm == VGS_PSM_T4HH);
+    uint32_t clut[256];
+    if (paletted) {
+        vgs_vram_decode_clut(vram, tex0, texa, clut);
+    }
+
+    for (uint32_t y = 0; y < h; ++y) {
+        uint32_t *row = out_rgba + (size_t)y * w;
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t raw = vgs_vram_read_pixel(vram, tex0->tbp0, tex0->tbw, tex0->psm, x, y);
+            switch (tex0->psm) {
+                case VGS_PSM_CT32:
+                    row[x] = raw;
+                    break;
+                case VGS_PSM_CT24:
+                    row[x] = expand_ct24_to_rgba8(raw, texa);
+                    break;
+                case VGS_PSM_CT16:
+                case VGS_PSM_CT16S:
+                    row[x] = expand_ct16_to_rgba8((uint16_t)raw, texa);
+                    break;
+                case VGS_PSM_T8:
+                case VGS_PSM_T8H:
+                    row[x] = clut[raw & 0xFFu];
+                    break;
+                case VGS_PSM_T4:
+                case VGS_PSM_T4HL:
+                case VGS_PSM_T4HH:
+                    row[x] = clut[raw & 0x0Fu];
+                    break;
+                default:
+                    return VGS_ERR_UNSUPPORTED;
+            }
+        }
+    }
+    return VGS_OK;
+}
+
+/* =========================================================================
+ * HWREG Streaming Upload Helper (HOST -> LOCAL via BITBLTBUF/TRXPOS/TRXREG)
+ * ========================================================================= */
+
+static void vgs_hwreg_commit_pixel(uint32_t px) {
+    VgsHwTransfer *x = &g_vgs.hwxfer;
+    if (!x->active || !g_vgs.vram) return;
+    vgs_vram_write_pixel(g_vgs.vram,
+                         g_vgs.bitbltbuf.dbp, g_vgs.bitbltbuf.dbw, g_vgs.bitbltbuf.dpsm,
+                         g_vgs.trxpos.dsax + x->cur_x,
+                         g_vgs.trxpos.dsay + x->cur_y,
+                         px);
+    x->cur_x++;
+    if (x->cur_x >= g_vgs.trxreg.rrw) {
+        x->cur_x = 0u;
+        x->cur_y++;
+        if (x->cur_y >= g_vgs.trxreg.rrh) {
+            x->active = false;
+            x->carry_len = 0u;
+            g_vgs.vram_gen++;
+            g_vgs.stats.vram_uploads++;
+        }
+    }
+}
+
+void vgs_hwreg_write(uint64_t val) {
+    VgsHwTransfer *x = &g_vgs.hwxfer;
+    if (!x->active || !g_vgs.vram) return;
+
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; ++i) {
+        bytes[i] = (uint8_t)((val >> (i * 8)) & 0xFFu);
+    }
+    g_vgs.stats.vram_upload_bytes += 8u;
+
+    switch (g_vgs.bitbltbuf.dpsm) {
+        case VGS_PSM_CT32:
+        case VGS_PSM_Z32:
+            vgs_hwreg_commit_pixel((uint32_t)(val & 0xFFFFFFFFu));
+            vgs_hwreg_commit_pixel((uint32_t)(val >> 32));
+            break;
+        case VGS_PSM_CT24:
+        case VGS_PSM_Z24: {
+            uint8_t buf[16];
+            memcpy(buf, x->carry, x->carry_len);
+            memcpy(buf + x->carry_len, bytes, 8u);
+            uint32_t total = x->carry_len + 8u;
+            uint32_t pos = 0u;
+            while (pos + 3u <= total && x->active) {
+                uint32_t px = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1u] << 8) | ((uint32_t)buf[pos + 2u] << 16);
+                vgs_hwreg_commit_pixel(px);
+                pos += 3u;
+            }
+            if (x->active) {
+                x->carry_len = total - pos;
+                if (x->carry_len > 0u) memcpy(x->carry, buf + pos, x->carry_len);
+            } else {
+                x->carry_len = 0u;
+            }
+            break;
+        }
+        case VGS_PSM_CT16:
+        case VGS_PSM_CT16S:
+        case VGS_PSM_Z16:
+        case VGS_PSM_Z16S:
+            for (int i = 0; i < 4 && x->active; ++i) {
+                vgs_hwreg_commit_pixel((uint32_t)((val >> (i * 16)) & 0xFFFFu));
+            }
+            break;
+        case VGS_PSM_T8:
+        case VGS_PSM_T8H:
+            for (int i = 0; i < 8 && x->active; ++i) {
+                vgs_hwreg_commit_pixel(bytes[i]);
+            }
+            break;
+        case VGS_PSM_T4:
+        case VGS_PSM_T4HL:
+        case VGS_PSM_T4HH:
+            for (int i = 0; i < 8 && x->active; ++i) {
+                vgs_hwreg_commit_pixel(bytes[i] & 0x0Fu);
+                if (x->active) vgs_hwreg_commit_pixel((bytes[i] >> 4) & 0x0Fu);
+            }
+            break;
+        default:
+            x->active = false;
+            break;
+    }
+}
