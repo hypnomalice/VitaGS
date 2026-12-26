@@ -76,6 +76,7 @@ typedef struct {
     uint32_t    logical_h;
     uint32_t    target_w;
     uint32_t    target_h;
+    uint32_t    last_cleared_frame;
     VgxmTarget *target;
 } VgsTargetEntry;
 
@@ -89,6 +90,7 @@ static struct {
     VgsTexEntry    tex_cache[VGS_MAX_TEX_CACHE];
     VgsTargetEntry targets[VGS_MAX_TARGETS];
     uint32_t       lru_clock;
+    uint32_t       frame_id;
 
     bool           pass_active;
     uint16_t       active_fbp;
@@ -342,20 +344,32 @@ static void ensure_pass_for_frame(const VgsFrame *frame) {
         }
     } else {
         VgsTargetEntry *te = find_or_create_target(fbp, frame);
-        if (te && vgxm_begin_pass(te->target, &no_clear) == VGXM_OK) {
-            s_rt.active_target    = te->target;
-            s_rt.active_fbp       = fbp;
-            s_rt.active_w         = te->target_w;
-            s_rt.active_h         = te->target_h;
-            s_rt.active_logical_w = te->logical_w;
-            s_rt.active_logical_h = te->logical_h;
-            s_rt.pass_active      = true;
+        if (te) {
+            VgxmClear pass_clear = no_clear;
+            if (te->last_cleared_frame != s_rt.frame_id) {
+                /* First time touching this offscreen FBP target this frame:
+                 * clear color to transparent black and depth to 0.0 (PS2 reversed-Z far). */
+                pass_clear.clear_color = true;
+                pass_clear.clear_depth = true;
+                pass_clear.depth       = 0.0f;
+                te->last_cleared_frame = s_rt.frame_id;
+            }
+            if (vgxm_begin_pass(te->target, &pass_clear) == VGXM_OK) {
+                s_rt.active_target    = te->target;
+                s_rt.active_fbp       = fbp;
+                s_rt.active_w         = te->target_w;
+                s_rt.active_h         = te->target_h;
+                s_rt.active_logical_w = te->logical_w;
+                s_rt.active_logical_h = te->logical_h;
+                s_rt.pass_active      = true;
+            }
         }
     }
 }
 
 VgsResult vgs_backend_begin_frame(bool clear_color, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
                                   bool clear_depth, float depth_z) {
+    s_rt.frame_id++;
     VgxmClear cl;
     memset(&cl, 0, sizeof(cl));
     cl.clear_color = clear_color;

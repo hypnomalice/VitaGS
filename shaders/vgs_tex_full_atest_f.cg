@@ -13,40 +13,40 @@ float4 main(
     uniform float4 u_clamp_rect
 ) : COLOR {
     float2 uv = v_uv;
-    int wms = (int)(u_clamp_mode.x + 0.5f);
-    int wmt = (int)(u_clamp_mode.y + 0.5f);
+    float wms = u_clamp_mode.x;
+    float wmt = u_clamp_mode.y;
 
-    if (wms == 2) {
+    if (wms > 1.5f && wms < 2.5f) {
         float px = clamp(uv.x * u_clamp_mode.z, u_clamp_rect.x + 0.5f, u_clamp_rect.y + 0.5f);
         uv.x = px / u_clamp_mode.z;
-    } else if (wms == 3) {
+    } else if (wms >= 2.5f) {
         float span = max(u_clamp_rect.x + 1.0f, 1.0f);
         float px = uv.x * u_clamp_mode.z;
         uv.x = (px - floor(px / span) * span + u_clamp_rect.y) / u_clamp_mode.z;
     }
 
-    if (wmt == 2) {
+    if (wmt > 1.5f && wmt < 2.5f) {
         float py = clamp(uv.y * u_clamp_mode.w, u_clamp_rect.z + 0.5f, u_clamp_rect.w + 0.5f);
         uv.y = py / u_clamp_mode.w;
-    } else if (wmt == 3) {
+    } else if (wmt >= 2.5f) {
         float span = max(u_clamp_rect.z + 1.0f, 1.0f);
         float py = uv.y * u_clamp_mode.w;
         uv.y = (py - floor(py / span) * span + u_clamp_rect.w) / u_clamp_mode.w;
     }
 
     float4 tc = tex2D(u_tex, uv);
-    int tfx = (int)(u_gs_params.x + 0.5f);
+    float tfx = u_gs_params.x;
     bool tcc_rgba = (u_gs_params.y > 0.5f);
 
     float3 rgb;
     float raw_a;
-    if (tfx == 1) {
+    if (tfx > 0.5f && tfx < 1.5f) {
         rgb   = tc.rgb;
         raw_a = tcc_rgba ? tc.a : v_color.a;
-    } else if (tfx == 2) {
+    } else if (tfx >= 1.5f && tfx < 2.5f) {
         rgb   = saturate(tc.rgb * v_color.rgb * 1.9921875f + v_color.aaa);
         raw_a = tcc_rgba ? saturate(tc.a * v_color.a * 1.9921875f) : v_color.a;
-    } else if (tfx == 3) {
+    } else if (tfx >= 2.5f) {
         rgb   = saturate(tc.rgb * v_color.rgb * 1.9921875f + v_color.aaa);
         raw_a = tcc_rgba ? tc.a : v_color.a;
     } else {
@@ -55,15 +55,16 @@ float4 main(
     }
 
     float ref = u_atest.y;
-    int op = (int)(u_atest.x + 0.5f);
+    float op = u_atest.x;
     bool alpha_ok = true;
-    if (op == 0)      alpha_ok = false;
-    else if (op == 2) alpha_ok = (raw_a < ref - 0.001f);
-    else if (op == 3) alpha_ok = (raw_a <= ref + 0.001f);
-    else if (op == 4) alpha_ok = (abs(raw_a - ref) <= 0.002f);
-    else if (op == 5) alpha_ok = (raw_a >= ref - 0.001f);
-    else if (op == 6) alpha_ok = (raw_a > ref + 0.001f);
-    else if (op == 7) alpha_ok = (abs(raw_a - ref) > 0.002f);
+    if (op < 0.5f)      alpha_ok = false;
+    else if (op < 1.5f) alpha_ok = true;
+    else if (op < 2.5f) alpha_ok = (raw_a < ref - 0.001f);
+    else if (op < 3.5f) alpha_ok = (raw_a <= ref + 0.001f);
+    else if (op < 4.5f) alpha_ok = (abs(raw_a - ref) <= 0.002f);
+    else if (op < 5.5f) alpha_ok = (raw_a >= ref - 0.001f);
+    else if (op < 6.5f) alpha_ok = (raw_a > ref + 0.001f);
+    else                alpha_ok = (abs(raw_a - ref) > 0.002f);
     if (!alpha_ok) discard;
 
     if (u_fog_col.w > 0.5f) {

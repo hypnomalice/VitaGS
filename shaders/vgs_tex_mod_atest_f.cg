@@ -14,15 +14,16 @@ float4 main(
     float raw_a = (u_gs_params.y > 0.5f) ? saturate(tc.a * v_color.a * 1.9921875f) : v_color.a;
 
     float ref = u_atest.y;
-    int op = (int)(u_atest.x + 0.5f);
+    float op = u_atest.x;
     bool alpha_ok = true;
-    if (op == 0)      alpha_ok = false;
-    else if (op == 2) alpha_ok = (raw_a < ref - 0.001f);
-    else if (op == 3) alpha_ok = (raw_a <= ref + 0.001f);
-    else if (op == 4) alpha_ok = (abs(raw_a - ref) <= 0.002f);
-    else if (op == 5) alpha_ok = (raw_a >= ref - 0.001f);
-    else if (op == 6) alpha_ok = (raw_a > ref + 0.001f);
-    else if (op == 7) alpha_ok = (abs(raw_a - ref) > 0.002f);
+    if (op < 0.5f)      alpha_ok = false;
+    else if (op < 1.5f) alpha_ok = true;
+    else if (op < 2.5f) alpha_ok = (raw_a < ref - 0.001f);
+    else if (op < 3.5f) alpha_ok = (raw_a <= ref + 0.001f);
+    else if (op < 4.5f) alpha_ok = (abs(raw_a - ref) <= 0.002f);
+    else if (op < 5.5f) alpha_ok = (raw_a >= ref - 0.001f);
+    else if (op < 6.5f) alpha_ok = (raw_a > ref + 0.001f);
+    else                alpha_ok = (abs(raw_a - ref) > 0.002f);
     if (!alpha_ok) discard;
 
     float3 rgb = saturate(tc.rgb * v_color.rgb * 1.9921875f);
