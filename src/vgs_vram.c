@@ -2,6 +2,10 @@
 #include "vgs_internal.h"
 #include <string.h>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 /* =========================================================================
  * PS2 GS Page / Block / Column Swizzle Tables
  * ========================================================================= */
@@ -384,6 +388,54 @@ void vgs_vram_decode_clut(const uint8_t *vram, const VgsTex0 *tex0, const VgsTex
     }
 }
 
+typedef struct {
+    bool     valid;
+    uint32_t vram_gen;
+    uint64_t key;
+    uint32_t rgba[256];
+} VgsClutCacheSlot;
+
+static VgsClutCacheSlot s_clut_cache[4];
+static uint32_t         s_clut_rr = 0u;
+
+static const uint32_t *vgs_get_cached_clut(const uint8_t *vram, const VgsTex0 *tex0,
+                                           const VgsTexa *texa, uint32_t scratch[256]) {
+    if (vram == g_vgs.vram && g_vgs.initialized) {
+        bool is_4bit = (tex0->psm == VGS_PSM_T4 || tex0->psm == VGS_PSM_T4HL || tex0->psm == VGS_PSM_T4HH);
+        uint64_t key = ((uint64_t)tex0->cbp) |
+                       ((uint64_t)tex0->cpsm << 14) |
+                       ((uint64_t)tex0->csm << 20) |
+                       ((uint64_t)tex0->csa << 21) |
+                       ((uint64_t)(is_4bit ? 1u : 0u) << 26) |
+                       ((uint64_t)(texa ? texa->ta0 : 0u) << 28) |
+                       ((uint64_t)(texa ? texa->ta1 : 0x80u) << 36) |
+                       ((uint64_t)((texa && texa->aem) ? 1u : 0u) << 44);
+        uint32_t gen = g_vgs.vram_gen;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (s_clut_cache[i].valid && s_clut_cache[i].vram_gen == gen && s_clut_cache[i].key == key) {
+                return s_clut_cache[i].rgba;
+            }
+        }
+        VgsClutCacheSlot *slot = &s_clut_cache[s_clut_rr++ & 3u];
+        vgs_vram_decode_clut(vram, tex0, texa, slot->rgba);
+        slot->valid    = true;
+        slot->vram_gen = gen;
+        slot->key      = key;
+        return slot->rgba;
+    }
+    vgs_vram_decode_clut(vram, tex0, texa, scratch);
+    return scratch;
+}
+
+static inline void store4_rgba(uint32_t *dst, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3) {
+#ifdef __ARM_NEON
+    uint32_t tmp[4] = { p0, p1, p2, p3 };
+    vst1q_u32(dst, vld1q_u32(tmp));
+#else
+    dst[0] = p0; dst[1] = p1; dst[2] = p2; dst[3] = p3;
+#endif
+}
+
 VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const VgsTexa *texa,
                                 uint32_t *out_rgba) {
     if (!vram || !tex0 || !out_rgba) return VGS_ERR_INVALID_ARG;
@@ -392,13 +444,94 @@ VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const 
     uint32_t w = 1u << tw;
     uint32_t h = 1u << th;
 
-    bool paletted = (tex0->psm == VGS_PSM_T8 || tex0->psm == VGS_PSM_T4 ||
-                     tex0->psm == VGS_PSM_T8H || tex0->psm == VGS_PSM_T4HL ||
-                     tex0->psm == VGS_PSM_T4HH);
-    uint32_t clut[256];
-    if (paletted) {
-        vgs_vram_decode_clut(vram, tex0, texa, clut);
+    if (tex0->psm == VGS_PSM_T8) {
+        uint32_t clut_scratch[256];
+        const uint32_t *clut = vgs_get_cached_clut(vram, tex0, texa, clut_scratch);
+        uint32_t stride128 = vgs_page_stride_128(tex0->tbw);
+        uint32_t bp = tex0->tbp0;
+
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint32_t *row = out_rgba + (size_t)y * w;
+            uint32_t page_y = (y >> 6) * stride128;
+            uint32_t blk_row = (y >> 4) & 3u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t xor_x = (col & 1u) ? 8u : 0u;
+            const uint8_t *col_lut = kColByte8[y & 3u];
+            const uint8_t *l0 = col_lut + xor_x;
+            const uint8_t *l1 = col_lut + (xor_x ^ 8u);
+
+            for (uint32_t bx = 0u; bx < w; bx += 16u) {
+                uint32_t page = (bx >> 7) + page_y;
+                uint32_t blk  = kBlock32[blk_row][(bx >> 4) & 7u];
+                uint32_t base = (((bp + page * 32u + blk) * 256u) + col * 64u) & (VGS_VRAM_BYTES - 1u);
+                const uint8_t *src = vram + base;
+                if (bx + 16u <= w) {
+                    store4_rgba(row + bx +  0u, clut[src[l0[0]]], clut[src[l0[1]]], clut[src[l0[2]]], clut[src[l0[3]]]);
+                    store4_rgba(row + bx +  4u, clut[src[l0[4]]], clut[src[l0[5]]], clut[src[l0[6]]], clut[src[l0[7]]]);
+                    store4_rgba(row + bx +  8u, clut[src[l1[0]]], clut[src[l1[1]]], clut[src[l1[2]]], clut[src[l1[3]]]);
+                    store4_rgba(row + bx + 12u, clut[src[l1[4]]], clut[src[l1[5]]], clut[src[l1[6]]], clut[src[l1[7]]]);
+                } else {
+                    for (uint32_t i = 0u; bx + i < w; ++i) {
+                        row[bx + i] = clut[src[col_lut[i ^ xor_x]]];
+                    }
+                }
+            }
+        }
+        return VGS_OK;
     }
+
+    if (tex0->psm == VGS_PSM_T4) {
+        uint32_t clut_scratch[256];
+        const uint32_t *clut = vgs_get_cached_clut(vram, tex0, texa, clut_scratch);
+        uint32_t stride128 = vgs_page_stride_128(tex0->tbw);
+        uint32_t bp = tex0->tbp0;
+
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint32_t *row = out_rgba + (size_t)y * w;
+            uint32_t page_y = (y >> 7) * stride128;
+            uint32_t blk_row = (y >> 4) & 7u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t byte_xor = (col & 1u) ? 8u : 0u;
+            const uint8_t *col_lut = kColByte8[y & 3u];
+            const uint8_t *l0 = col_lut + byte_xor;
+            const uint8_t *l1 = col_lut + (byte_xor ^ 8u);
+
+            for (uint32_t bx = 0u; bx < w; bx += 32u) {
+                uint32_t page = (bx >> 7) + page_y;
+                uint32_t blk  = kBlock16[blk_row][(bx >> 5) & 3u];
+                uint32_t base = (((bp + page * 32u + blk) * 256u) + col * 64u) & (VGS_VRAM_BYTES - 1u);
+                const uint8_t *src = vram + base;
+                if (bx + 32u <= w) {
+                    for (uint32_t i = 0u; i < 8u; i += 2u) {
+                        uint8_t b0 = src[l0[i]];
+                        uint8_t b1 = src[l0[i + 1u]];
+                        store4_rgba(row + bx + i * 2u,
+                                    clut[b0 & 0x0Fu], clut[b0 >> 4],
+                                    clut[b1 & 0x0Fu], clut[b1 >> 4]);
+                    }
+                    for (uint32_t i = 0u; i < 8u; i += 2u) {
+                        uint8_t b0 = src[l1[i]];
+                        uint8_t b1 = src[l1[i + 1u]];
+                        store4_rgba(row + bx + 16u + i * 2u,
+                                    clut[b0 & 0x0Fu], clut[b0 >> 4],
+                                    clut[b1 & 0x0Fu], clut[b1 >> 4]);
+                    }
+                } else {
+                    for (uint32_t i = 0u; bx + i < w; ++i) {
+                        uint32_t cx = i ^ (byte_xor << 1);
+                        uint8_t b = src[col_lut[cx >> 1]];
+                        row[bx + i] = clut[(cx & 1u) ? (b >> 4) : (b & 0x0Fu)];
+                    }
+                }
+            }
+        }
+        return VGS_OK;
+    }
+
+    bool paletted = (tex0->psm == VGS_PSM_T8H || tex0->psm == VGS_PSM_T4HL ||
+                     tex0->psm == VGS_PSM_T4HH);
+    uint32_t clut_scratch[256];
+    const uint32_t *clut = paletted ? vgs_get_cached_clut(vram, tex0, texa, clut_scratch) : NULL;
 
     for (uint32_t y = 0; y < h; ++y) {
         uint32_t *row = out_rgba + (size_t)y * w;
@@ -415,11 +548,9 @@ VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const 
                 case VGS_PSM_CT16S:
                     row[x] = expand_ct16_to_rgba8((uint16_t)raw, texa);
                     break;
-                case VGS_PSM_T8:
                 case VGS_PSM_T8H:
                     row[x] = clut[raw & 0xFFu];
                     break;
-                case VGS_PSM_T4:
                 case VGS_PSM_T4HL:
                 case VGS_PSM_T4HH:
                     row[x] = clut[raw & 0x0Fu];

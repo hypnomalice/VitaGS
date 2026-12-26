@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host unit tests (-Werror)
+        run: |
+          mkdir -p build_host
+          SRCS="src/vgs_vram.c src/vgs_state.c src/vgs_gif.c src/vgs_vu.c src/vgs_render.c"
+          for t in test_vgs_vram test_vgs_gif test_vgs_state test_vgs_vu; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -DVITAGS_HOST_ONLY -Iinclude -Isrc tests/${t}.c $SRCS -lm -o build_host/${t}
+            ./build_host/${t}
+          done
+
+  vitasdk-build:
+    runs-on: ubuntu-latest
+    container:
+      image: vitasdk/vitasdk:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch VitaGXM
+        run: git clone --depth 1 https://github.com/hypnomalice/VitaGXM.git /tmp/VitaGXM
+      - name: Build & install libVitaGS.a (ARMv7 Release)
+        run: |
+          cmake -S . -B build_vita \
+            -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVITAGS_VITAGXM_DIR=/tmp/VitaGXM \
+            -DVITAGS_BUILD_EXAMPLES=ON
+          cmake --build build_vita -j"$(nproc)"
+          cmake --install build_vita --prefix /tmp/stage
+          ! grep -rn "gc-sections" /tmp/stage/lib/cmake /tmp/stage/lib/pkgconfig
