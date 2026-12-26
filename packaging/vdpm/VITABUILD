@@ -8,7 +8,7 @@ license=('MIT')
 depends=('vitagxm')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaGS/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('cbd0d3f5eb99799a479acd458b60013f823a170e18dd7677cd9767544625fab0')
 
 build() {
   cd "VitaGS-${pkgver}"
