@@ -3,6 +3,9 @@
 #define VGS_INTERNAL_H
 
 #include "vitags/vitags.h"
+#ifndef VITAGS_HOST_ONLY
+#include <vitagxm/vitagxm.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +48,8 @@ typedef struct {
 
 typedef struct {
     bool            initialized;
+    bool            in_frame;
+    VgsCmdList     *active_cmdlist;
     VgsDesc         desc;
     VgsStats        stats;
 
@@ -129,6 +134,15 @@ VgsResult      vgs_backend_end_frame(void);
 void           vgs_backend_ensure_batch_space(uint32_t needed_verts);
 void           vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count, bool is_quads);
 void           vgs_backend_texflush(void);
+
+/* Deferred command list internal bridges */
+void           vgs_cmdlist_record_from_flush(VgsCmdList *cl, const VgsGpuVertex *verts,
+                                             uint32_t vert_count, bool is_quads);
+#ifndef VITAGS_HOST_ONLY
+uint32_t       vgs_backend_record_batch(VgxmDeferredCtx *dctx, const VgsGpuVertex *verts,
+                                        uint32_t vert_count, bool is_quads, bool *out_is_atest);
+VgsResult      vgs_backend_execute_cmdlist(const VgxmCmdList *gxm_cl);
+#endif
 
 #ifdef __cplusplus
 }

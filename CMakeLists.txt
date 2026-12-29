@@ -33,6 +33,7 @@ add_library(VitaGS STATIC
     src/vgs_gif.c
     src/vgs_vu.c
     src/vgs_render.c
+    src/vgs_cmdlist.c
 )
 add_library(VitaGS::VitaGS ALIAS VitaGS)
 
@@ -108,11 +109,11 @@ install(FILES
 
 if(VITAGS_HOST_ONLY AND VITAGS_BUILD_TESTS)
     enable_testing()
-    foreach(t test_vgs_vram test_vgs_state test_vgs_gif test_vgs_vu)
+    foreach(t test_vgs_vram test_vgs_state test_vgs_gif test_vgs_vu test_vgs_cmdlist)
         add_executable(${t} tests/${t}.c)
         target_link_libraries(${t} PRIVATE VitaGS)
         target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_options(${t} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+        target_compile_options(${t} PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
 endif()

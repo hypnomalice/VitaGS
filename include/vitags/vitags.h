@@ -130,6 +130,59 @@ typedef void (*VgsHostDrawCallback)(const VgsGpuVertex *verts, uint32_t vert_cou
 void vgs_host_set_draw_callback(VgsHostDrawCallback cb, void *user_data);
 #endif
 
+/* =========================================================================
+ * Deferred Hardware Command Lists (VgxmCmdList / SceGxmCommandList)
+ * ========================================================================= */
+
+/** Reusable hardware deferred command list backed by a VitaGXM VgxmDeferredCtx. */
+typedef struct VgsCmdList VgsCmdList;
+
+/**
+ * Create a reusable deferred hardware command list for recording static VitaGS
+ * passes or primitive batches.
+ * `cmd_ring_bytes` configures the VDM/vertex/fragment ring budget (0 = balanced defaults).
+ * `transient_bytes` configures per-list transient vertex storage (0 = balanced default).
+ */
+VgsCmdList *vgs_cmdlist_create(size_t cmd_ring_bytes, size_t transient_bytes);
+
+/** Destroy a command list and release its underlying deferred context. */
+void vgs_cmdlist_destroy(VgsCmdList *cl);
+
+/**
+ * Begin recording VitaGS draws into `cl`.
+ * Flushes any pending immediate VitaGS vertex batch first, resets `cl`, and redirects
+ * subsequent GS draws (normal kicks, GIF packets, VU batches, or `vgs_cmdlist_submit_batch`)
+ * into `cl` until `vgs_cmdlist_end_record(cl)` is called.
+ * May be invoked ahead of time (outside `vgs_begin_frame`) or inside an active frame.
+ */
+VgsResult vgs_cmdlist_begin_record(VgsCmdList *cl);
+
+/**
+ * Directly record a prebuilt primitive vertex batch into `cl` using the current GS register
+ * state (triangles, or 4-vertex indexed quads when `is_quads` is true).
+ */
+VgsResult vgs_cmdlist_submit_batch(VgsCmdList *cl, const VgsGpuVertex *verts,
+                                   uint32_t vert_count, bool is_quads);
+
+/** Flush remaining captured vertices into `cl` and finalize it for hardware replay. */
+VgsResult vgs_cmdlist_end_record(VgsCmdList *cl);
+
+/** Reset `cl` to empty/invalid without destroying its backing deferred context. */
+void vgs_cmdlist_reset(VgsCmdList *cl);
+
+/**
+ * Replay a finalized command list inside an active VitaGS frame via a single hardware
+ * `vgxm_cmdlist_execute()` (`sceGxmExecuteCommandList`) call. Flushes any pending immediate
+ * batch beforehand and synchronizes both VitaGXM and VitaGS state shadow caches afterwards.
+ */
+VgsResult vgs_cmdlist_execute(const VgsCmdList *cl);
+
+/** Return true if `cl` holds a finalized, executable command list. */
+bool vgs_cmdlist_is_valid(const VgsCmdList *cl);
+
+/** Return the number of hardware draw passes recorded in `cl`. */
+uint32_t vgs_cmdlist_draw_count(const VgsCmdList *cl);
+
 #ifdef __cplusplus
 }
 #endif

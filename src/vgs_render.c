@@ -27,8 +27,12 @@ void vgs_backend_ensure_batch_space(uint32_t needed_verts) {
 }
 
 void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count, bool is_quads) {
-    (void)is_quads;
     if (!verts || vert_count == 0u) return;
+    if (g_vgs.active_cmdlist) {
+        vgs_cmdlist_record_from_flush(g_vgs.active_cmdlist, verts, vert_count, is_quads);
+        return;
+    }
+    (void)is_quads;
     VgsShaderTier tier = vgs_select_shader_tier();
     g_vgs.stats.draw_calls++;
     if (tier == VGS_SHADER_UNTEX_ATEST || tier == VGS_SHADER_MOD_ATEST || tier == VGS_SHADER_FULL_ATEST) {
@@ -492,6 +496,16 @@ void vgs_backend_ensure_batch_space(uint32_t needed_verts) {
     if (g_vgs.batch_count + needed_verts > g_vgs.batch_cap) {
         vgs_flush();
     }
+    if (g_vgs.active_cmdlist) {
+        /* While capturing into a deferred command list, stage in CPU batch buffer so we
+         * do not consume the main frame's transient vertex ring. */
+        g_vgs.batch_verts = g_vgs.cpu_batch_verts;
+        g_vgs.batch_cap   = g_vgs.desc.max_batch_verts;
+        if (s_rt.quad_ibo_max_quads > 0u && g_vgs.batch_cap > s_rt.quad_ibo_max_quads * 4u) {
+            g_vgs.batch_cap = s_rt.quad_ibo_max_quads * 4u;
+        }
+        return;
+    }
     if (s_rt.in_frame && g_vgs.batch_count == 0u) {
         if (!s_rt.ring_base || s_rt.ring_cursor + needed_verts > s_rt.ring_cap) {
             uint32_t cap = g_vgs.desc.max_batch_verts;
@@ -837,59 +851,80 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
     return e->tex;
 }
 
-static void submit_draw_pass(VgsShaderTier tier, const VgsContextState *c, const VgsPrim *p,
-                             const VgsMappedBlend *mb, const VgxmTexture *tex,
-                             const void *gpu_verts, uint32_t vert_count, bool is_quads,
-                             bool depth_test, bool depth_write, VgxmDepthFunc depth_func,
-                             VgsAlphaTest atst_override) {
+static bool submit_draw_pass_target(VgxmDeferredCtx *dctx,
+                                    uint32_t target_w, uint32_t target_h,
+                                    uint32_t logical_w, uint32_t logical_h,
+                                    VgsShaderTier tier, const VgsContextState *c, const VgsPrim *p,
+                                    const VgsMappedBlend *mb, const VgxmTexture *tex,
+                                    const void *gpu_verts, uint32_t vert_count, bool is_quads,
+                                    bool depth_test, bool depth_write, VgxmDepthFunc depth_func,
+                                    VgsAlphaTest atst_override) {
     VgxmPipeline *pipe = get_or_create_pipeline(tier, mb);
-    if (!pipe) return;
-
-    bool pipe_changed = (pipe != s_rt.last_bound_pipe);
-    if (pipe_changed) {
-        vgxm_bind_pipeline(pipe);
-    }
-    vgxm_set_depth_state(depth_test, depth_write, depth_func);
-    vgxm_set_viewport(0.0f, 0.0f, (float)s_rt.active_w, (float)s_rt.active_h, 0.0f, 1.0f);
+    if (!pipe || target_w == 0u || target_h == 0u || logical_w == 0u || logical_h == 0u) return false;
 
     /* Map GS scissor rectangle from logical PS2 display space to active Vita target space */
-    float sx = (float)s_rt.active_w / (float)s_rt.active_logical_w;
-    float sy = (float)s_rt.active_h / (float)s_rt.active_logical_h;
+    float sx = (float)target_w / (float)logical_w;
+    float sy = (float)target_h / (float)logical_h;
     uint32_t sc_x0 = (uint32_t)((float)c->scissor.x0 * sx);
     uint32_t sc_y0 = (uint32_t)((float)c->scissor.y0 * sy);
     uint32_t sc_x1 = (uint32_t)((float)(c->scissor.x1 + 1u) * sx + 0.5f);
     uint32_t sc_y1 = (uint32_t)((float)(c->scissor.y1 + 1u) * sy + 0.5f);
-    if (sc_x0 > s_rt.active_w) sc_x0 = s_rt.active_w;
-    if (sc_y0 > s_rt.active_h) sc_y0 = s_rt.active_h;
-    if (sc_x1 > s_rt.active_w) sc_x1 = s_rt.active_w;
-    if (sc_y1 > s_rt.active_h) sc_y1 = s_rt.active_h;
+    if (sc_x0 > target_w) sc_x0 = target_w;
+    if (sc_y0 > target_h) sc_y0 = target_h;
+    if (sc_x1 > target_w) sc_x1 = target_w;
+    if (sc_y1 > target_h) sc_y1 = target_h;
     uint32_t sc_w = (sc_x1 > sc_x0) ? (sc_x1 - sc_x0) : 0u;
     uint32_t sc_h = (sc_y1 > sc_y0) ? (sc_y1 - sc_y0) : 0u;
-    if (sc_w == 0u || sc_h == 0u) return;
-    vgxm_set_scissor(sc_x0, sc_y0, sc_w, sc_h);
+    if (sc_w == 0u || sc_h == 0u) return false;
 
-    /* Dirty-tracked vertex uniform u_v_vp upload (skipped when pipeline & logical target unchanged) */
-    if (pipe_changed ||
-        s_rt.last_vp_log_w != s_rt.active_logical_w ||
-        s_rt.last_vp_log_h != s_rt.active_logical_h) {
-        void *vub = vgxm_reserve_vertex_uniforms();
+    if (dctx) {
+        vgxm_dctx_bind_pipeline(dctx, pipe);
+        vgxm_dctx_set_depth_state(dctx, depth_test, depth_write, depth_func);
+        vgxm_dctx_set_viewport(dctx, 0.0f, 0.0f, (float)target_w, (float)target_h, 0.0f, 1.0f);
+        vgxm_dctx_set_scissor(dctx, sc_x0, sc_y0, sc_w, sc_h);
+
+        void *vub = vgxm_dctx_reserve_vertex_uniforms(dctx);
         if (vub) {
             float vp[4] = {
-                2.0f / (float)s_rt.active_logical_w,
-                2.0f / (float)s_rt.active_logical_h,
+                2.0f / (float)logical_w,
+                2.0f / (float)logical_h,
                 0.0f,
                 0.0f
             };
             vgxm_uniform_write_fast(vub, s_rt.u_v_vp, vp, 4u);
-            s_rt.last_vp_log_w = s_rt.active_logical_w;
-            s_rt.last_vp_log_h = s_rt.active_logical_h;
         }
+    } else {
+        bool pipe_changed = (pipe != s_rt.last_bound_pipe);
+        if (pipe_changed) {
+            vgxm_bind_pipeline(pipe);
+        }
+        vgxm_set_depth_state(depth_test, depth_write, depth_func);
+        vgxm_set_viewport(0.0f, 0.0f, (float)target_w, (float)target_h, 0.0f, 1.0f);
+        vgxm_set_scissor(sc_x0, sc_y0, sc_w, sc_h);
+
+        /* Dirty-tracked vertex uniform u_v_vp upload (skipped when pipeline & logical target unchanged) */
+        if (pipe_changed ||
+            s_rt.last_vp_log_w != logical_w ||
+            s_rt.last_vp_log_h != logical_h) {
+            void *vub = vgxm_reserve_vertex_uniforms();
+            if (vub) {
+                float vp[4] = {
+                    2.0f / (float)logical_w,
+                    2.0f / (float)logical_h,
+                    0.0f,
+                    0.0f
+                };
+                vgxm_uniform_write_fast(vub, s_rt.u_v_vp, vp, 4u);
+                s_rt.last_vp_log_w = logical_w;
+                s_rt.last_vp_log_h = logical_h;
+            }
+        }
+        s_rt.last_bound_pipe = pipe;
     }
-    s_rt.last_bound_pipe = pipe;
 
     /* Fragment uniforms */
     const VgsShaderProg *fp = &s_rt.frag[tier];
-    void *fub = vgxm_reserve_fragment_uniforms();
+    void *fub = dctx ? vgxm_dctx_reserve_fragment_uniforms(dctx) : vgxm_reserve_fragment_uniforms();
     if (fub) {
         float fog_col[4] = {
             (float)g_vgs.fog_r * (1.0f / 255.0f),
@@ -936,17 +971,77 @@ static void submit_draw_pass(VgsShaderTier tier, const VgsContextState *c, const
         }
     }
 
-    if (tex) {
-        vgxm_bind_texture(0u, tex);
-    }
-    vgxm_bind_vertex_stream(0u, gpu_verts);
-    if (is_quads && s_rt.quad_ibo && (vert_count / 4u) <= s_rt.quad_ibo_max_quads) {
-        vgxm_draw_indexed(VGXM_PRIM_TRIANGLES, VGXM_INDEX_U16,
-                          vgxm_buffer_ptr(s_rt.quad_ibo), (vert_count / 4u) * 6u);
+    if (dctx) {
+        if (tex) vgxm_dctx_bind_texture(dctx, 0u, tex);
+        vgxm_dctx_bind_vertex_stream(dctx, 0u, gpu_verts);
+        if (is_quads && s_rt.quad_ibo && (vert_count / 4u) <= s_rt.quad_ibo_max_quads) {
+            vgxm_dctx_draw_indexed(dctx, VGXM_PRIM_TRIANGLES, VGXM_INDEX_U16,
+                                   vgxm_buffer_ptr(s_rt.quad_ibo), (vert_count / 4u) * 6u);
+        } else {
+            vgxm_dctx_draw(dctx, VGXM_PRIM_TRIANGLES, 0u, vert_count);
+        }
     } else {
-        vgxm_draw(VGXM_PRIM_TRIANGLES, 0u, vert_count);
+        if (tex) vgxm_bind_texture(0u, tex);
+        vgxm_bind_vertex_stream(0u, gpu_verts);
+        if (is_quads && s_rt.quad_ibo && (vert_count / 4u) <= s_rt.quad_ibo_max_quads) {
+            vgxm_draw_indexed(VGXM_PRIM_TRIANGLES, VGXM_INDEX_U16,
+                              vgxm_buffer_ptr(s_rt.quad_ibo), (vert_count / 4u) * 6u);
+        } else {
+            vgxm_draw(VGXM_PRIM_TRIANGLES, 0u, vert_count);
+        }
+        g_vgs.stats.draw_calls++;
     }
-    g_vgs.stats.draw_calls++;
+    return true;
+}
+
+static void submit_draw_pass(VgsShaderTier tier, const VgsContextState *c, const VgsPrim *p,
+                             const VgsMappedBlend *mb, const VgxmTexture *tex,
+                             const void *gpu_verts, uint32_t vert_count, bool is_quads,
+                             bool depth_test, bool depth_write, VgxmDepthFunc depth_func,
+                             VgsAlphaTest atst_override) {
+    (void)submit_draw_pass_target(NULL, s_rt.active_w, s_rt.active_h,
+                                  s_rt.active_logical_w, s_rt.active_logical_h,
+                                  tier, c, p, mb, tex, gpu_verts, vert_count, is_quads,
+                                  depth_test, depth_write, depth_func, atst_override);
+}
+
+static void resolve_deferred_target_dims(const VgsFrame *frame,
+                                         uint32_t *out_tw, uint32_t *out_th,
+                                         uint32_t *out_lw, uint32_t *out_lh) {
+    if (s_rt.pass_active && s_rt.active_fbp == frame->fbp && s_rt.active_w > 0u && s_rt.active_h > 0u) {
+        *out_tw = s_rt.active_w;
+        *out_th = s_rt.active_h;
+        *out_lw = s_rt.active_logical_w;
+        *out_lh = s_rt.active_logical_h;
+        return;
+    }
+    if (frame->fbp == g_vgs.primary_fbp) {
+        vgxm_get_render_resolution(out_tw, out_th);
+        *out_lw = g_vgs.desc.display_width;
+        *out_lh = g_vgs.desc.display_height;
+        return;
+    }
+    uint32_t log_w = (frame->fbw > 0u) ? ((uint32_t)frame->fbw * 64u) : g_vgs.desc.display_width;
+    uint32_t log_h = g_vgs.desc.display_height;
+    for (uint32_t i = 0; i < VGS_MAX_TARGETS; ++i) {
+        if (g_vgs.target_hints[i].used && g_vgs.target_hints[i].fbp == frame->fbp) {
+            log_w = g_vgs.target_hints[i].width;
+            log_h = g_vgs.target_hints[i].height;
+            break;
+        }
+    }
+    uint32_t tw = (uint32_t)((float)log_w * g_vgs.desc.offscreen_scale + 0.5f);
+    uint32_t th = (uint32_t)((float)log_h * g_vgs.desc.offscreen_scale + 0.5f);
+    if (tw < 64u) tw = 64u;
+    if (th < 64u) th = 64u;
+    if (tw > 960u) tw = 960u;
+    if (th > 544u) th = 544u;
+    tw = (tw + 15u) & ~15u;
+    th = (th + 15u) & ~15u;
+    *out_tw = tw;
+    *out_th = th;
+    *out_lw = log_w;
+    *out_lh = log_h;
 }
 
 static VgsAlphaTest invert_atst(VgsAlphaTest a) {
@@ -963,8 +1058,96 @@ static VgsAlphaTest invert_atst(VgsAlphaTest a) {
     }
 }
 
+uint32_t vgs_backend_record_batch(VgxmDeferredCtx *dctx, const VgsGpuVertex *verts,
+                                  uint32_t vert_count, bool is_quads, bool *out_is_atest) {
+    if (!dctx || !verts || vert_count == 0u) return 0u;
+    const VgsPrim *p = vgs_effective_prim();
+    const VgsContextState *c = &g_vgs.ctx[p->ctxt & 1u];
+
+    size_t bytes = (size_t)vert_count * sizeof(VgsGpuVertex);
+    void *gpu_verts = vgxm_dctx_alloc_transient(dctx, bytes, 16u);
+    if (!gpu_verts) return 0u;
+    memcpy(gpu_verts, verts, bytes);
+
+    const VgxmTexture *tex = NULL;
+    if (p->tme) {
+        tex = resolve_gs_texture(c);
+        if (!tex) return 0u;
+    }
+
+    uint32_t target_w = 0u, target_h = 0u, logical_w = 0u, logical_h = 0u;
+    resolve_deferred_target_dims(&c->frame, &target_w, &target_h, &logical_w, &logical_h);
+
+    VgsShaderTier tier = vgs_select_shader_tier();
+    VgsMappedBlend mb = map_gs_blend(p->abe, &c->alpha, c->frame.fbmsk);
+    bool depth_test = c->test.zte;
+    bool depth_write = !c->zbuf.zmsk;
+    VgxmDepthFunc depth_func = map_gs_depth_func(&c->test);
+
+    if (out_is_atest) {
+        *out_is_atest = (tier == VGS_SHADER_UNTEX_ATEST ||
+                         tier == VGS_SHADER_MOD_ATEST ||
+                         tier == VGS_SHADER_FULL_ATEST);
+    }
+
+    uint32_t emitted = 0u;
+    if (!c->test.ate || c->test.atst == VGS_ATST_ALWAYS || c->test.afail == VGS_AFAIL_KEEP) {
+        if (submit_draw_pass_target(dctx, target_w, target_h, logical_w, logical_h,
+                                    tier, c, p, &mb, tex, gpu_verts, vert_count, is_quads,
+                                    depth_test, depth_write, depth_func, c->test.atst)) {
+            emitted = 1u;
+        }
+        return emitted;
+    }
+
+    /* Two-pass fallback for PS2 AFAIL = FB_ONLY / ZB_ONLY / RGB_ONLY */
+    if (submit_draw_pass_target(dctx, target_w, target_h, logical_w, logical_h,
+                                tier, c, p, &mb, tex, gpu_verts, vert_count, is_quads,
+                                depth_test, depth_write, depth_func, c->test.atst)) {
+        emitted++;
+    }
+
+    VgsAlphaTest inv = invert_atst(c->test.atst);
+    VgsMappedBlend mb2 = mb;
+    bool dw2 = depth_write;
+    if (c->test.afail == VGS_AFAIL_FB_ONLY) {
+        dw2 = false;
+    } else if (c->test.afail == VGS_AFAIL_RGB_ONLY) {
+        dw2 = false;
+        mb2.color_mask &= VGXM_COLOR_MASK_RGB;
+    } else if (c->test.afail == VGS_AFAIL_ZB_ONLY) {
+        mb2.color_mask = VGXM_COLOR_MASK_NONE;
+    }
+    if (submit_draw_pass_target(dctx, target_w, target_h, logical_w, logical_h,
+                                tier, c, p, &mb2, tex, gpu_verts, vert_count, is_quads,
+                                depth_test, dw2, depth_func, inv)) {
+        emitted++;
+    }
+    return emitted;
+}
+
+VgsResult vgs_backend_execute_cmdlist(const VgxmCmdList *gxm_cl) {
+    if (!gxm_cl || !s_rt.in_frame) return VGS_ERR_INVALID_ARG;
+    const VgsPrim *p = vgs_effective_prim();
+    const VgsContextState *c = &g_vgs.ctx[p->ctxt & 1u];
+    ensure_pass_for_frame(&c->frame);
+    if (!s_rt.pass_active) return VGS_ERR_GXM;
+
+    VgxmResult res = vgxm_cmdlist_execute(gxm_cl);
+    /* Synchronize both VitaGXM and VitaGS state shadow caches after deferred replay */
+    vgxm_flush_state_cache();
+    s_rt.last_bound_pipe = NULL;
+    s_rt.last_vp_log_w   = 0u;
+    s_rt.last_vp_log_h   = 0u;
+    return (res == VGXM_OK) ? VGS_OK : VGS_ERR_GXM;
+}
+
 void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count, bool is_quads) {
     if (!verts || vert_count == 0u) return;
+    if (g_vgs.active_cmdlist) {
+        vgs_cmdlist_record_from_flush(g_vgs.active_cmdlist, verts, vert_count, is_quads);
+        return;
+    }
     const VgsPrim *p = vgs_effective_prim();
     const VgsContextState *c = &g_vgs.ctx[p->ctxt & 1u];
 

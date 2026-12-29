@@ -164,6 +164,7 @@ VgsResult vgs_init(const VgsDesc *desc) {
 
 void vgs_shutdown(void) {
     if (!g_vgs.initialized) return;
+    g_vgs.active_cmdlist = NULL;
     vgs_flush();
     vgs_backend_shutdown();
     vgs_vram_reset_caches();
@@ -179,12 +180,15 @@ VgsResult vgs_begin_frame(bool clear_color, uint8_t r, uint8_t g, uint8_t b, uin
     g_vgs.batch_count    = 0u;
     g_vgs.batch_is_quads = false;
     g_vgs.vqueue_count   = 0u;
-    return vgs_backend_begin_frame(clear_color, r, g, b, a, clear_depth, depth_z);
+    VgsResult res = vgs_backend_begin_frame(clear_color, r, g, b, a, clear_depth, depth_z);
+    if (res == VGS_OK) g_vgs.in_frame = true;
+    return res;
 }
 
 VgsResult vgs_end_frame(void) {
     if (!g_vgs.initialized) return VGS_ERR_NOT_INIT;
     vgs_flush();
+    g_vgs.in_frame = false;
     return vgs_backend_end_frame();
 }
 
