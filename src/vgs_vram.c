@@ -428,12 +428,10 @@ static const uint32_t *vgs_get_cached_clut(const uint8_t *vram, const VgsTex0 *t
 }
 
 static inline void store4_rgba(uint32_t *dst, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3) {
-#ifdef __ARM_NEON
-    uint32_t tmp[4] = { p0, p1, p2, p3 };
-    vst1q_u32(dst, vld1q_u32(tmp));
-#else
-    dst[0] = p0; dst[1] = p1; dst[2] = p2; dst[3] = p3;
-#endif
+    dst[0] = p0;
+    dst[1] = p1;
+    dst[2] = p2;
+    dst[3] = p3;
 }
 
 VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const VgsTexa *texa,
