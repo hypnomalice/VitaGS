@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
 
-if(DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+option(VITAGS_HOST_ONLY "Build host-only VitaGS library and tests without VitaSDK" OFF)
+option(VITAGS_BUILD_TESTS "Build VitaGS host unit tests" ON)
+
+if(NOT VITAGS_HOST_ONLY AND DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain file")
 endif()
 
 project(VitaGS VERSION 1.0.0 LANGUAGES C)
 
-if(NOT VITA)
-    message(FATAL_ERROR "VitaGS requires the PS Vita (VitaSDK) toolchain")
+if(NOT VITAGS_HOST_ONLY AND NOT VITA)
+    message(FATAL_ERROR "VitaGS requires the PS Vita (VitaSDK) toolchain (or pass -DVITAGS_HOST_ONLY=ON for host unit tests)")
 endif()
 
 string(COMPARE EQUAL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" VITAGS_IS_TOP_LEVEL)
@@ -16,7 +19,7 @@ string(COMPARE EQUAL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" VITAGS_
 option(VITAGS_BUILD_EXAMPLES "Build VitaGS PS Vita example/self-test VPKs" OFF)
 set(VITAGS_VITAGXM_DIR "" CACHE PATH "Optional path to local VitaGXM source checkout if not installed in VitaSDK")
 
-if(NOT TARGET VitaGXM::VitaGXM)
+if(NOT VITAGS_HOST_ONLY AND NOT TARGET VitaGXM::VitaGXM)
     if(VITAGS_VITAGXM_DIR)
         add_subdirectory("${VITAGS_VITAGXM_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_vitagxm" EXCLUDE_FROM_ALL)
     else()
@@ -47,16 +50,23 @@ target_include_directories(VitaGS
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_compile_options(VitaGS PRIVATE
-    -Wall -Wextra -Wno-unused-parameter
-    -ffunction-sections -fdata-sections
-    -mcpu=cortex-a9 -mfpu=neon
-)
+if(VITAGS_HOST_ONLY)
+    target_compile_definitions(VitaGS PUBLIC VITAGS_HOST_ONLY=1)
+    target_compile_options(VitaGS PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+    target_link_libraries(VitaGS PUBLIC m)
+else()
+    target_compile_options(VitaGS PRIVATE
+        -Wall -Wextra -Wno-unused-parameter
+        -ffunction-sections -fdata-sections
+        -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon
+        -fomit-frame-pointer -fno-math-errno -fno-trapping-math
+    )
 
-target_link_libraries(VitaGS PUBLIC
-    VitaGXM::VitaGXM
-    m
-)
+    target_link_libraries(VitaGS PUBLIC
+        VitaGXM::VitaGXM
+        m
+    )
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -96,6 +106,17 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
 )
 
-if(VITAGS_BUILD_EXAMPLES AND VITAGS_IS_TOP_LEVEL)
+if(VITAGS_HOST_ONLY AND VITAGS_BUILD_TESTS)
+    enable_testing()
+    foreach(t test_vgs_vram test_vgs_state test_vgs_gif test_vgs_vu)
+        add_executable(${t} tests/${t}.c)
+        target_link_libraries(${t} PRIVATE VitaGS)
+        target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_options(${t} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+        add_test(NAME ${t} COMMAND ${t})
+    endforeach()
+endif()
+
+if(NOT VITAGS_HOST_ONLY AND VITAGS_BUILD_EXAMPLES AND VITAGS_IS_TOP_LEVEL)
     add_subdirectory(examples/01_gs_selftest)
 endif()

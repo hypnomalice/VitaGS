@@ -65,14 +65,31 @@ static void test_gif_packed_ad_and_sprite(void) {
     assert(consumed == 10u);
     vgs_flush();
 
+    /* 4-vert indexed sprite: [0]=tl, [1]=tr, [2]=bl, [3]=br (33% fewer verts than 6-vert expansion) */
     assert(cap.calls == 1u);
-    assert(cap.count == 6u);
+    assert(cap.count == 4u);
     assert(cap.last_tier == VGS_SHADER_MOD_OPAQUE);
     /* Top-left should be (10, 20), bottom-right (110, 120), all verts get provoking color (128,64,32,128) */
     assert(fabsf(cap.verts[0].x - 10.0f) < 0.01f && fabsf(cap.verts[0].y - 20.0f) < 0.01f);
-    assert(fabsf(cap.verts[4].x - 110.0f) < 0.01f && fabsf(cap.verts[4].y - 120.0f) < 0.01f);
+    assert(fabsf(cap.verts[1].x - 110.0f) < 0.01f && fabsf(cap.verts[1].y - 20.0f) < 0.01f);
+    assert(fabsf(cap.verts[2].x - 10.0f) < 0.01f && fabsf(cap.verts[2].y - 120.0f) < 0.01f);
+    assert(fabsf(cap.verts[3].x - 110.0f) < 0.01f && fabsf(cap.verts[3].y - 120.0f) < 0.01f);
     assert(cap.verts[0].r == 128u && cap.verts[0].g == 64u && cap.verts[0].b == 32u && cap.verts[0].a == 128u);
-    assert(fabsf(cap.verts[4].s - 1.0f) < 0.01f && fabsf(cap.verts[4].t - 1.0f) < 0.01f);
+    assert(fabsf(cap.verts[3].s - 1.0f) < 0.01f && fabsf(cap.verts[3].t - 1.0f) < 0.01f);
+
+    /* Multiple consecutive sprites batch together at 4 verts each; switching to triangle auto-flushes */
+    memset(&cap, 0, sizeof(cap));
+    vgs_kick_xyz2(16u * 16u, 32u * 16u, 0x400000u);
+    vgs_kick_xyz2(36u * 16u, 52u * 16u, 0x400000u);
+    vgs_kick_xyz2(40u * 16u, 60u * 16u, 0x400000u);
+    vgs_kick_xyz2(80u * 16u, 90u * 16u, 0x400000u);
+    vgs_write_reg(VGS_REG_PRIM, vgs_pack_prim(VGS_PRIM_TRIANGLE, false, true, false, false, false, true, 0u, false));
+    vgs_kick_xyz2(16u * 16u, 32u * 16u, 0x400000u);
+    vgs_kick_xyz2(36u * 16u, 32u * 16u, 0x400000u);
+    vgs_kick_xyz2(16u * 16u, 52u * 16u, 0x400000u);
+    vgs_flush();
+    assert(cap.calls == 2u); /* Batch 1: 2 sprites (8 verts); Batch 2: 1 triangle (3 verts) */
+    assert(cap.count == 11u);
 }
 
 static void test_tristrip_adc_and_image_upload(void) {

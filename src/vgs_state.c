@@ -18,6 +18,30 @@ void vgs_desc_defaults(VgsDesc *desc) {
     desc->use_lpddr_textures = false;
 }
 
+static void update_ctx_z_recip(VgsContextState *c) {
+    switch (c->zbuf.psm) {
+        case VGS_PSM_Z16:
+        case VGS_PSM_Z16S:
+            c->z_mask    = 0xFFFFu;
+            c->inv_z_max = 1.0f / 65535.0f;
+            break;
+        case VGS_PSM_Z24:
+            c->z_mask    = 0xFFFFFFu;
+            c->inv_z_max = 1.0f / 16777215.0f;
+            break;
+        case VGS_PSM_Z32:
+        default:
+            c->z_mask    = 0xFFFFFFFFu;
+            c->inv_z_max = 1.0f / 4294967295.0f;
+            break;
+    }
+}
+
+static void update_ctx_tex_recip(VgsContextState *c) {
+    c->inv_tex_w = 1.0f / (float)(1u << (c->tex0.tw > 10u ? 10u : c->tex0.tw));
+    c->inv_tex_h = 1.0f / (float)(1u << (c->tex0.th > 10u ? 10u : c->tex0.th));
+}
+
 void vgs_state_reset(void) {
     for (int i = 0; i < 2; ++i) {
         VgsContextState *c = &g_vgs.ctx[i];
@@ -54,6 +78,8 @@ void vgs_state_reset(void) {
         c->scissor.y1   = (uint16_t)(g_vgs.desc.display_height > 0u ? g_vgs.desc.display_height - 1u : 447u);
         c->xyoffset.ofx = 0u;
         c->xyoffset.ofy = 0u;
+        update_ctx_z_recip(c);
+        update_ctx_tex_recip(c);
     }
     memset(&g_vgs.prim_reg, 0, sizeof(g_vgs.prim_reg));
     g_vgs.prim_reg.prim = VGS_PRIM_TRIANGLE;
@@ -114,18 +140,19 @@ VgsResult vgs_init(const VgsDesc *desc) {
     if (!g_vgs.vram) return VGS_ERR_OUT_OF_MEMORY;
 
     g_vgs.batch_cap = g_vgs.desc.max_batch_verts;
-    g_vgs.batch_verts = (VgsGpuVertex *)malloc(sizeof(VgsGpuVertex) * g_vgs.batch_cap);
-    if (!g_vgs.batch_verts) {
+    g_vgs.cpu_batch_verts = (VgsGpuVertex *)malloc(sizeof(VgsGpuVertex) * g_vgs.batch_cap);
+    if (!g_vgs.cpu_batch_verts) {
         free(g_vgs.vram);
         g_vgs.vram = NULL;
         return VGS_ERR_OUT_OF_MEMORY;
     }
+    g_vgs.batch_verts = g_vgs.cpu_batch_verts;
 
     vgs_vram_reset_caches();
     vgs_state_reset();
     VgsResult r = vgs_backend_init();
     if (r != VGS_OK) {
-        free(g_vgs.batch_verts);
+        free(g_vgs.cpu_batch_verts);
         free(g_vgs.vram);
         memset(&g_vgs, 0, sizeof(g_vgs));
         return r;
@@ -140,7 +167,7 @@ void vgs_shutdown(void) {
     vgs_flush();
     vgs_backend_shutdown();
     vgs_vram_reset_caches();
-    free(g_vgs.batch_verts);
+    free(g_vgs.cpu_batch_verts);
     free(g_vgs.vram);
     memset(&g_vgs, 0, sizeof(g_vgs));
 }
@@ -149,8 +176,9 @@ VgsResult vgs_begin_frame(bool clear_color, uint8_t r, uint8_t g, uint8_t b, uin
                           bool clear_depth, float depth_z) {
     if (!g_vgs.initialized) return VGS_ERR_NOT_INIT;
     memset(&g_vgs.stats, 0, sizeof(g_vgs.stats));
-    g_vgs.batch_count = 0u;
-    g_vgs.vqueue_count = 0u;
+    g_vgs.batch_count    = 0u;
+    g_vgs.batch_is_quads = false;
+    g_vgs.vqueue_count   = 0u;
     return vgs_backend_begin_frame(clear_color, r, g, b, a, clear_depth, depth_z);
 }
 
@@ -163,8 +191,10 @@ VgsResult vgs_end_frame(void) {
 void vgs_flush(void) {
     if (!g_vgs.initialized || g_vgs.batch_count == 0u) return;
     uint32_t n = g_vgs.batch_count;
-    g_vgs.batch_count = 0u;
-    vgs_backend_flush_batch(g_vgs.batch_verts, n);
+    bool is_quads = g_vgs.batch_is_quads;
+    g_vgs.batch_count    = 0u;
+    g_vgs.batch_is_quads = false;
+    vgs_backend_flush_batch(g_vgs.batch_verts, n, is_quads);
 }
 
 void vgs_set_display_size(uint32_t width, uint32_t height) {
@@ -353,10 +383,11 @@ void vgs_set_frame(uint8_t ctx, const VgsFrame *frame) {
 
 void vgs_set_zbuf(uint8_t ctx, const VgsZbuf *zbuf) {
     if (!zbuf) return;
-    VgsZbuf *cur = &g_vgs.ctx[ctx & 1u].zbuf;
-    if (zbuf_equal(cur, zbuf)) return;
+    VgsContextState *cs = &g_vgs.ctx[ctx & 1u];
+    if (zbuf_equal(&cs->zbuf, zbuf)) return;
     vgs_flush();
-    *cur = *zbuf;
+    cs->zbuf = *zbuf;
+    update_ctx_z_recip(cs);
     g_vgs.state_dirty = true;
 }
 
@@ -365,10 +396,11 @@ void vgs_set_tex0(uint8_t ctx, const VgsTex0 *tex0) {
     VgsTex0 clamped = *tex0;
     if (clamped.tw > 10u) clamped.tw = 10u;
     if (clamped.th > 10u) clamped.th = 10u;
-    VgsTex0 *cur = &g_vgs.ctx[ctx & 1u].tex0;
-    if (tex0_equal(cur, &clamped)) return;
+    VgsContextState *cs = &g_vgs.ctx[ctx & 1u];
+    if (tex0_equal(&cs->tex0, &clamped)) return;
     vgs_flush();
-    *cur = clamped;
+    cs->tex0 = clamped;
+    update_ctx_tex_recip(cs);
     g_vgs.state_dirty = true;
 }
 
@@ -466,6 +498,8 @@ void vgs_set_colclamp(bool enabled) {
 
 void vgs_texflush(void) {
     vgs_flush();
+    /* Per-page VRAM dirty tracking handles actual VRAM/CLUT modifications without
+     * wiping unaffected cached textures on every PS2 TEXFLUSH register write. */
     g_vgs.vram_gen++;
     vgs_backend_texflush();
 }

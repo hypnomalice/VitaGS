@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "vgs_internal.h"
 #include "vitags/vitags.h"
 #include <assert.h>
 #include <stdio.h>
@@ -200,10 +201,58 @@ static void test_csm1_clut_and_decode(void) {
     free(vram);
 }
 
+static void test_per_page_vram_dirty_tracking(void) {
+    VgsDesc d;
+    vgs_desc_defaults(&d);
+    assert(vgs_init(&d) == VGS_OK);
+
+    /* Texture A at TBP0=32 (page 1, CT32 64x32), Texture B at TBP0=128 (page 4, CT32 64x32),
+     * Paletted Texture C at TBP0=256 (page 8, T8 64x64) with CLUT at CBP=320 (page 10) */
+    VgsTex0 texA, texB, texC;
+    memset(&texA, 0, sizeof(texA));
+    texA.tbp0 = 32u;  texA.tbw = 1u; texA.psm = VGS_PSM_CT32; texA.tw = 6u; texA.th = 5u;
+
+    memset(&texB, 0, sizeof(texB));
+    texB.tbp0 = 128u; texB.tbw = 1u; texB.psm = VGS_PSM_CT32; texB.tw = 6u; texB.th = 5u;
+
+    memset(&texC, 0, sizeof(texC));
+    texC.tbp0 = 256u; texC.tbw = 1u; texC.psm = VGS_PSM_T8;   texC.tw = 6u; texC.th = 6u;
+    texC.cbp  = 320u; texC.cpsm = VGS_PSM_CT32; texC.csm = 0u;
+
+    uint64_t sigA0 = vgs_vram_tex_page_sig(&texA);
+    uint64_t sigB0 = vgs_vram_tex_page_sig(&texB);
+    uint64_t sigC0 = vgs_vram_tex_page_sig(&texC);
+
+    /* TEXFLUSH must NOT invalidate unaffected VRAM page signatures */
+    vgs_texflush();
+    assert(vgs_vram_tex_page_sig(&texA) == sigA0);
+    assert(vgs_vram_tex_page_sig(&texB) == sigB0);
+    assert(vgs_vram_tex_page_sig(&texC) == sigC0);
+
+    /* Writing into page 1 (Texture A) must dirty ONLY Texture A, leaving B and C untouched */
+    uint32_t dummy[16] = { 0 };
+    assert(vgs_vram_upload_rect(vgs_vram_ptr(), 32u, 1u, VGS_PSM_CT32, 0u, 0u, 4u, 4u,
+                                dummy, sizeof(dummy)) == VGS_OK);
+    assert(vgs_vram_tex_page_sig(&texA) != sigA0);
+    assert(vgs_vram_tex_page_sig(&texB) == sigB0);
+    assert(vgs_vram_tex_page_sig(&texC) == sigC0);
+
+    /* Writing into CLUT page 10 must dirty ONLY paletted Texture C */
+    uint64_t sigA1 = vgs_vram_tex_page_sig(&texA);
+    assert(vgs_vram_upload_rect(vgs_vram_ptr(), 320u, 1u, VGS_PSM_CT32, 0u, 0u, 4u, 4u,
+                                dummy, sizeof(dummy)) == VGS_OK);
+    assert(vgs_vram_tex_page_sig(&texA) == sigA1);
+    assert(vgs_vram_tex_page_sig(&texB) == sigB0);
+    assert(vgs_vram_tex_page_sig(&texC) != sigC0);
+
+    vgs_shutdown();
+}
+
 int main(void) {
     test_ct32_and_upper_bits();
     test_ct16_t8_t4_bijections();
     test_csm1_clut_and_decode();
+    test_per_page_vram_dirty_tracking();
     printf("test_vgs_vram: ALL PASSED\n");
     return 0;
 }

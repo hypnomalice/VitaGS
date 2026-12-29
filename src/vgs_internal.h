@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+#define VGS_VRAM_PAGES 512u /* 4 MiB GS VRAM / 8 KiB per page */
+
 typedef struct {
     VgsFrame    frame;
     VgsZbuf     zbuf;
@@ -19,6 +21,11 @@ typedef struct {
     VgsScissor  scissor;
     VgsXyOffset xyoffset;
     bool        fba;
+    /* Cached reciprocals updated on TEX0/ZBUF change (eliminates 3 FP32 divides per vertex) */
+    float       inv_tex_w;
+    float       inv_tex_h;
+    float       inv_z_max;
+    uint32_t    z_mask;
 } VgsContextState;
 
 typedef struct {
@@ -41,9 +48,10 @@ typedef struct {
     VgsDesc         desc;
     VgsStats        stats;
 
-    /* 4 MiB local GS VRAM mirror */
+    /* 4 MiB local GS VRAM mirror + per-page 8 KiB dirty generation tracking */
     uint8_t        *vram;
     uint32_t        vram_gen;
+    uint32_t        page_gen[VGS_VRAM_PAGES];
 
     /* Dual GS drawing contexts (CONTEXT_1 = 0, CONTEXT_2 = 1) */
     VgsContextState ctx[2];
@@ -75,10 +83,12 @@ typedef struct {
     uint32_t        vqueue_count;
     uint32_t        strip_parity;
 
-    /* CPU vertex batching buffer */
+    /* Vertex batching buffer (points directly into VitaGXM transient slice on Vita) */
+    VgsGpuVertex   *cpu_batch_verts;
     VgsGpuVertex   *batch_verts;
     uint32_t        batch_count;
     uint32_t        batch_cap;
+    bool            batch_is_quads;
     bool            state_dirty;
 
     /* Logical target size hints (keyed by FBP) */
@@ -105,6 +115,10 @@ void           vgs_kick_vertex_internal(uint16_t x_12_4, uint16_t y_12_4,
                                         uint8_t fog, bool adc);
 void           vgs_hwreg_write(uint64_t val);
 void           vgs_vram_reset_caches(void);
+void           vgs_vram_dirty_rect(uint32_t bp, uint32_t bw, VgsPsm psm,
+                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+uint64_t       vgs_vram_clut_page_sig(const VgsTex0 *tex0);
+uint64_t       vgs_vram_tex_page_sig(const VgsTex0 *tex0);
 
 /* Backend hooks (implemented in vgs_render.c) */
 VgsResult      vgs_backend_init(void);
@@ -112,7 +126,8 @@ void           vgs_backend_shutdown(void);
 VgsResult      vgs_backend_begin_frame(bool clear_color, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
                                        bool clear_depth, float depth_z);
 VgsResult      vgs_backend_end_frame(void);
-void           vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count);
+void           vgs_backend_ensure_batch_space(uint32_t needed_verts);
+void           vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count, bool is_quads);
 void           vgs_backend_texflush(void);
 
 #ifdef __cplusplus

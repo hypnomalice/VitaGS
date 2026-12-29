@@ -20,7 +20,14 @@ VgsResult vgs_backend_begin_frame(bool clear_color, uint8_t r, uint8_t g, uint8_
 VgsResult vgs_backend_end_frame(void) { return VGS_OK; }
 void vgs_backend_texflush(void) {}
 
-void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count) {
+void vgs_backend_ensure_batch_space(uint32_t needed_verts) {
+    if (g_vgs.batch_count + needed_verts > g_vgs.batch_cap) {
+        vgs_flush();
+    }
+}
+
+void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count, bool is_quads) {
+    (void)is_quads;
     if (!verts || vert_count == 0u) return;
     VgsShaderTier tier = vgs_select_shader_tier();
     g_vgs.stats.draw_calls++;
@@ -66,7 +73,7 @@ typedef struct {
     bool              used;
     uint64_t          key_lo;
     uint64_t          key_hi;
-    uint32_t          vram_gen;
+    uint64_t          page_sig;
     uint32_t          last_used;
     uint32_t          last_frame;
     uint32_t          w, h;
@@ -104,12 +111,27 @@ static struct {
     uint32_t       frame_id;
 
     bool           pass_active;
+    bool           in_frame;
     uint16_t       active_fbp;
     VgxmTarget    *active_target;
     uint32_t       active_w;
     uint32_t       active_h;
     uint32_t       active_logical_w;
     uint32_t       active_logical_h;
+
+    /* Dirty-tracked vertex uniform u_v_vp shadow cache */
+    VgxmPipeline  *last_bound_pipe;
+    uint32_t       last_vp_log_w;
+    uint32_t       last_vp_log_h;
+
+    /* Static CDRAM quad index buffer (0,1,2, 2,1,3, ...) for 4-vert indexed sprites/quads */
+    VgxmBuffer    *quad_ibo;
+    uint32_t       quad_ibo_max_quads;
+
+    /* Direct-to-transient vertex ring slice (zero CPU->transient double copy) */
+    VgsGpuVertex  *ring_base;
+    uint32_t       ring_cap;
+    uint32_t       ring_cursor;
 
     uint32_t      *decode_scratch;
     uint32_t       decode_scratch_pixels;
@@ -248,6 +270,31 @@ VgsResult vgs_backend_init(void) {
         s_rt.frag[i].u_clamp_rect = vgxm_shader_uniform(fs, "u_clamp_rect");
     }
 
+    /* Build static CDRAM quad index buffer: (0,1,2, 2,1,3, 4,5,6, 6,5,7, ...) */
+    uint32_t max_quads = g_vgs.desc.max_batch_verts / 4u;
+    if (max_quads < 64u) max_quads = 64u;
+    if (max_quads > 16383u) max_quads = 16383u; /* keep base+3 <= 65535 for u16 IBO */
+    uint16_t *qidx = (uint16_t *)malloc((size_t)max_quads * 6u * sizeof(uint16_t));
+    if (qidx) {
+        for (uint32_t q = 0u; q < max_quads; ++q) {
+            uint16_t b = (uint16_t)(q * 4u);
+            qidx[q * 6u + 0u] = (uint16_t)(b + 0u);
+            qidx[q * 6u + 1u] = (uint16_t)(b + 1u);
+            qidx[q * 6u + 2u] = (uint16_t)(b + 2u);
+            qidx[q * 6u + 3u] = (uint16_t)(b + 2u);
+            qidx[q * 6u + 4u] = (uint16_t)(b + 1u);
+            qidx[q * 6u + 5u] = (uint16_t)(b + 3u);
+        }
+        VgxmBufferDesc ibd = { (size_t)max_quads * 6u * sizeof(uint16_t), 4u, VGXM_MEM_CDRAM, qidx };
+        s_rt.quad_ibo = vgxm_buffer_create(&ibd);
+        if (!s_rt.quad_ibo) {
+            ibd.domain = VGXM_MEM_LPDDR;
+            s_rt.quad_ibo = vgxm_buffer_create(&ibd);
+        }
+        if (s_rt.quad_ibo) s_rt.quad_ibo_max_quads = max_quads;
+        free(qidx);
+    }
+
     s_rt.active_fbp = g_vgs.primary_fbp;
     return VGS_OK;
 }
@@ -257,6 +304,7 @@ void vgs_backend_shutdown(void) {
         vgxm_end_pass();
         s_rt.pass_active = false;
     }
+    if (s_rt.quad_ibo) vgxm_buffer_destroy(s_rt.quad_ibo);
     for (uint32_t i = 0; i < VGS_MAX_PIPELINES; ++i) {
         if (s_rt.pipes[i].pipe) vgxm_pipeline_destroy(s_rt.pipes[i].pipe);
     }
@@ -351,7 +399,8 @@ static void ensure_pass_for_frame(const VgsFrame *frame) {
 
     if (s_rt.pass_active) {
         vgxm_end_pass();
-        s_rt.pass_active = false;
+        s_rt.pass_active     = false;
+        s_rt.last_bound_pipe = NULL;
         g_vgs.stats.target_switches++;
     }
 
@@ -366,6 +415,7 @@ static void ensure_pass_for_frame(const VgsFrame *frame) {
             s_rt.active_logical_w = g_vgs.desc.display_width;
             s_rt.active_logical_h = g_vgs.desc.display_height;
             s_rt.pass_active      = true;
+            s_rt.last_bound_pipe  = NULL;
         }
     } else {
         VgsTargetEntry *te = find_or_create_target(fbp, frame);
@@ -387,6 +437,7 @@ static void ensure_pass_for_frame(const VgsFrame *frame) {
                 s_rt.active_logical_w = te->logical_w;
                 s_rt.active_logical_h = te->logical_h;
                 s_rt.pass_active      = true;
+                s_rt.last_bound_pipe  = NULL;
             }
         }
     }
@@ -395,6 +446,13 @@ static void ensure_pass_for_frame(const VgsFrame *frame) {
 VgsResult vgs_backend_begin_frame(bool clear_color, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
                                   bool clear_depth, float depth_z) {
     s_rt.frame_id++;
+    s_rt.in_frame        = true;
+    s_rt.ring_base       = NULL;
+    s_rt.ring_cap        = 0u;
+    s_rt.ring_cursor     = 0u;
+    s_rt.last_bound_pipe = NULL;
+    g_vgs.batch_verts    = g_vgs.cpu_batch_verts;
+    g_vgs.batch_cap      = g_vgs.desc.max_batch_verts;
     VgxmClear cl;
     memset(&cl, 0, sizeof(cl));
     cl.clear_color = clear_color;
@@ -420,7 +478,47 @@ VgsResult vgs_backend_end_frame(void) {
         vgxm_end_pass();
         s_rt.pass_active = false;
     }
+    s_rt.in_frame        = false;
+    s_rt.ring_base       = NULL;
+    s_rt.ring_cap        = 0u;
+    s_rt.ring_cursor     = 0u;
+    s_rt.last_bound_pipe = NULL;
+    g_vgs.batch_verts    = g_vgs.cpu_batch_verts;
+    g_vgs.batch_cap      = g_vgs.desc.max_batch_verts;
     return VGS_OK;
+}
+
+void vgs_backend_ensure_batch_space(uint32_t needed_verts) {
+    if (g_vgs.batch_count + needed_verts > g_vgs.batch_cap) {
+        vgs_flush();
+    }
+    if (s_rt.in_frame && g_vgs.batch_count == 0u) {
+        if (!s_rt.ring_base || s_rt.ring_cursor + needed_verts > s_rt.ring_cap) {
+            uint32_t cap = g_vgs.desc.max_batch_verts;
+            if (cap < needed_verts) cap = needed_verts;
+            VgsGpuVertex *slice = (VgsGpuVertex *)vgxm_alloc_transient((size_t)cap * sizeof(VgsGpuVertex), 16u);
+            if (slice) {
+                s_rt.ring_base   = slice;
+                s_rt.ring_cap    = cap;
+                s_rt.ring_cursor = 0u;
+            } else {
+                s_rt.ring_base   = NULL;
+                s_rt.ring_cap    = 0u;
+                s_rt.ring_cursor = 0u;
+            }
+        }
+        if (s_rt.ring_base) {
+            uint32_t avail = s_rt.ring_cap - s_rt.ring_cursor;
+            if (s_rt.quad_ibo_max_quads > 0u && avail > s_rt.quad_ibo_max_quads * 4u) {
+                avail = s_rt.quad_ibo_max_quads * 4u;
+            }
+            g_vgs.batch_verts = s_rt.ring_base + s_rt.ring_cursor;
+            g_vgs.batch_cap   = avail;
+        } else {
+            g_vgs.batch_verts = g_vgs.cpu_batch_verts;
+            g_vgs.batch_cap   = g_vgs.desc.max_batch_verts;
+        }
+    }
 }
 
 static inline uint32_t hash_u32(uint32_t k) {
@@ -612,7 +710,9 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
     VgxmWrap wrap_u  = (c->clamp.wms == VGS_CLAMP_CLAMP) ? VGXM_WRAP_CLAMP : VGXM_WRAP_REPEAT;
     VgxmWrap wrap_v  = (c->clamp.wmt == VGS_CLAMP_CLAMP) ? VGXM_WRAP_CLAMP : VGXM_WRAP_REPEAT;
 
-    if (match_slot >= 0 && s_rt.tex_cache[match_slot].vram_gen == g_vgs.vram_gen) {
+    /* Per-page VRAM + CLUT dirty signature: only misses when this texture's actual pages changed */
+    uint64_t cur_page_sig = vgs_vram_tex_page_sig(&c->tex0);
+    if (match_slot >= 0 && s_rt.tex_cache[match_slot].page_sig == cur_page_sig) {
         VgsTexEntry *e = &s_rt.tex_cache[match_slot];
         e->last_used  = s_rt.lru_clock;
         e->last_frame = s_rt.frame_id;
@@ -726,7 +826,7 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
     e->used       = true;
     e->key_lo     = key_lo;
     e->key_hi     = key_hi;
-    e->vram_gen   = g_vgs.vram_gen;
+    e->page_sig   = cur_page_sig;
     e->last_used  = s_rt.lru_clock;
     e->last_frame = s_rt.frame_id;
     if (evicted) {
@@ -739,13 +839,16 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
 
 static void submit_draw_pass(VgsShaderTier tier, const VgsContextState *c, const VgsPrim *p,
                              const VgsMappedBlend *mb, const VgxmTexture *tex,
-                             const void *gpu_verts, uint32_t vert_count,
+                             const void *gpu_verts, uint32_t vert_count, bool is_quads,
                              bool depth_test, bool depth_write, VgxmDepthFunc depth_func,
                              VgsAlphaTest atst_override) {
     VgxmPipeline *pipe = get_or_create_pipeline(tier, mb);
     if (!pipe) return;
 
-    vgxm_bind_pipeline(pipe);
+    bool pipe_changed = (pipe != s_rt.last_bound_pipe);
+    if (pipe_changed) {
+        vgxm_bind_pipeline(pipe);
+    }
     vgxm_set_depth_state(depth_test, depth_write, depth_func);
     vgxm_set_viewport(0.0f, 0.0f, (float)s_rt.active_w, (float)s_rt.active_h, 0.0f, 1.0f);
 
@@ -765,17 +868,24 @@ static void submit_draw_pass(VgsShaderTier tier, const VgsContextState *c, const
     if (sc_w == 0u || sc_h == 0u) return;
     vgxm_set_scissor(sc_x0, sc_y0, sc_w, sc_h);
 
-    /* Vertex uniforms */
-    void *vub = vgxm_reserve_vertex_uniforms();
-    if (vub) {
-        float vp[4] = {
-            2.0f / (float)s_rt.active_logical_w,
-            2.0f / (float)s_rt.active_logical_h,
-            0.0f,
-            0.0f
-        };
-        vgxm_uniform_write_fast(vub, s_rt.u_v_vp, vp, 4u);
+    /* Dirty-tracked vertex uniform u_v_vp upload (skipped when pipeline & logical target unchanged) */
+    if (pipe_changed ||
+        s_rt.last_vp_log_w != s_rt.active_logical_w ||
+        s_rt.last_vp_log_h != s_rt.active_logical_h) {
+        void *vub = vgxm_reserve_vertex_uniforms();
+        if (vub) {
+            float vp[4] = {
+                2.0f / (float)s_rt.active_logical_w,
+                2.0f / (float)s_rt.active_logical_h,
+                0.0f,
+                0.0f
+            };
+            vgxm_uniform_write_fast(vub, s_rt.u_v_vp, vp, 4u);
+            s_rt.last_vp_log_w = s_rt.active_logical_w;
+            s_rt.last_vp_log_h = s_rt.active_logical_h;
+        }
     }
+    s_rt.last_bound_pipe = pipe;
 
     /* Fragment uniforms */
     const VgsShaderProg *fp = &s_rt.frag[tier];
@@ -830,7 +940,12 @@ static void submit_draw_pass(VgsShaderTier tier, const VgsContextState *c, const
         vgxm_bind_texture(0u, tex);
     }
     vgxm_bind_vertex_stream(0u, gpu_verts);
-    vgxm_draw(VGXM_PRIM_TRIANGLES, 0u, vert_count);
+    if (is_quads && s_rt.quad_ibo && (vert_count / 4u) <= s_rt.quad_ibo_max_quads) {
+        vgxm_draw_indexed(VGXM_PRIM_TRIANGLES, VGXM_INDEX_U16,
+                          vgxm_buffer_ptr(s_rt.quad_ibo), (vert_count / 4u) * 6u);
+    } else {
+        vgxm_draw(VGXM_PRIM_TRIANGLES, 0u, vert_count);
+    }
     g_vgs.stats.draw_calls++;
 }
 
@@ -848,19 +963,29 @@ static VgsAlphaTest invert_atst(VgsAlphaTest a) {
     }
 }
 
-void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count) {
+void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count, bool is_quads) {
     if (!verts || vert_count == 0u) return;
     const VgsPrim *p = vgs_effective_prim();
     const VgsContextState *c = &g_vgs.ctx[p->ctxt & 1u];
 
+    /* Zero double-copy: when verts were emitted directly into our transient ring slice,
+     * consume the slice in-place without memcpy; only copy if flushed from CPU fallback. */
+    const void *gpu_verts = NULL;
+    if (s_rt.ring_base &&
+        verts >= s_rt.ring_base &&
+        verts < s_rt.ring_base + s_rt.ring_cap) {
+        gpu_verts = verts;
+        s_rt.ring_cursor += vert_count;
+    } else {
+        size_t bytes = (size_t)vert_count * sizeof(VgsGpuVertex);
+        void *tv = vgxm_alloc_transient(bytes, 16u);
+        if (!tv) return;
+        memcpy(tv, verts, bytes);
+        gpu_verts = tv;
+    }
+
     ensure_pass_for_frame(&c->frame);
     if (!s_rt.pass_active) return;
-
-    /* Copy CPU vertex batch to VitaGXM triple-buffered transient LPDDR ring */
-    size_t bytes = (size_t)vert_count * sizeof(VgsGpuVertex);
-    void *gpu_verts = vgxm_alloc_transient(bytes, 16u);
-    if (!gpu_verts) return;
-    memcpy(gpu_verts, verts, bytes);
 
     const VgxmTexture *tex = NULL;
     if (p->tme) {
@@ -882,14 +1007,14 @@ void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count) {
 
     /* Standard single-pass path (AFAIL == KEEP or ATE disabled) */
     if (!c->test.ate || c->test.atst == VGS_ATST_ALWAYS || c->test.afail == VGS_AFAIL_KEEP) {
-        submit_draw_pass(tier, c, p, &mb, tex, gpu_verts, vert_count,
+        submit_draw_pass(tier, c, p, &mb, tex, gpu_verts, vert_count, is_quads,
                          depth_test, depth_write, depth_func, c->test.atst);
         return;
     }
 
     /* Two-pass fallback for PS2 AFAIL = FB_ONLY / ZB_ONLY / RGB_ONLY */
     /* Pass 1: pixels passing ATST write both color and depth normally */
-    submit_draw_pass(tier, c, p, &mb, tex, gpu_verts, vert_count,
+    submit_draw_pass(tier, c, p, &mb, tex, gpu_verts, vert_count, is_quads,
                      depth_test, depth_write, depth_func, c->test.atst);
 
     /* Pass 2: pixels failing ATST perform the AFAIL partial write */
@@ -904,7 +1029,7 @@ void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count) {
     } else if (c->test.afail == VGS_AFAIL_ZB_ONLY) {
         mb2.color_mask = VGXM_COLOR_MASK_NONE;
     }
-    submit_draw_pass(tier, c, p, &mb2, tex, gpu_verts, vert_count,
+    submit_draw_pass(tier, c, p, &mb2, tex, gpu_verts, vert_count, is_quads,
                      depth_test, dw2, depth_func, inv);
 }
 

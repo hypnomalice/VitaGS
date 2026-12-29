@@ -1,47 +1,46 @@
 /* SPDX-License-Identifier: MIT */
 #include "vgs_internal.h"
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* =========================================================================
- * Primitive Assembly & Vertex Batching
+ * Primitive Assembly & Zero-Copy Direct-to-Transient Vertex Batching
  * ========================================================================= */
 
-static inline float z_raw_to_norm(uint32_t z_raw, VgsPsm zpsm) {
-    switch (zpsm) {
-        case VGS_PSM_Z16:
-        case VGS_PSM_Z16S:
-            return (float)(z_raw & 0xFFFFu) / 65535.0f;
-        case VGS_PSM_Z24:
-            return (float)(z_raw & 0xFFFFFFu) / 16777215.0f;
-        case VGS_PSM_Z32:
-        default:
-            return (float)z_raw / 4294967295.0f;
-    }
-}
+static inline void emit_gpu_vertex(const VgsVertLatch *v, const VgsVertLatch *flat_color_src) {
+    VgsGpuVertex tmp __attribute__((aligned(16)));
+    tmp.x   = v->x;
+    tmp.y   = v->y;
+    tmp.z   = v->z;
+    tmp.s   = v->s;
+    tmp.t   = v->t;
+    tmp.q   = v->q;
+    tmp.r   = flat_color_src->r;
+    tmp.g   = flat_color_src->g;
+    tmp.b   = flat_color_src->b;
+    tmp.a   = flat_color_src->a;
+    tmp.fog = v->fog;
 
-static void emit_gpu_vertex(const VgsVertLatch *v, const VgsVertLatch *flat_color_src) {
-    if (g_vgs.batch_count >= g_vgs.batch_cap) {
-        vgs_flush();
-    }
-    VgsGpuVertex *out = &g_vgs.batch_verts[g_vgs.batch_count++];
-    out->x   = v->x;
-    out->y   = v->y;
-    out->z   = v->z;
-    out->s   = v->s;
-    out->t   = v->t;
-    out->q   = v->q;
-    out->r   = flat_color_src->r;
-    out->g   = flat_color_src->g;
-    out->b   = flat_color_src->b;
-    out->a   = flat_color_src->a;
-    out->fog = v->fog;
+    VgsGpuVertex *dst = &g_vgs.batch_verts[g_vgs.batch_count++];
+#if defined(__ARM_NEON)
+    const uint32_t *s32 = (const uint32_t *)&tmp;
+    uint32_t       *d32 = (uint32_t *)dst;
+    vst1q_u32(d32 + 0u, vld1q_u32(s32 + 0u));
+    vst1q_u32(d32 + 4u, vld1q_u32(s32 + 4u));
+#else
+    *dst = tmp;
+#endif
     g_vgs.stats.vertices_submitted++;
 }
 
 static void emit_triangle(const VgsVertLatch *v0, const VgsVertLatch *v1, const VgsVertLatch *v2, bool iip) {
-    if (g_vgs.batch_count + 3u > g_vgs.batch_cap) {
+    if (g_vgs.batch_count > 0u && g_vgs.batch_is_quads) {
         vgs_flush();
     }
+    vgs_backend_ensure_batch_space(3u);
+    g_vgs.batch_is_quads = false;
     /* PS2 flat shading (IIP == 0) uses the provoking (last) vertex's RGBA */
     const VgsVertLatch *c0 = iip ? v0 : v2;
     const VgsVertLatch *c1 = iip ? v1 : v2;
@@ -53,10 +52,13 @@ static void emit_triangle(const VgsVertLatch *v0, const VgsVertLatch *v1, const 
 }
 
 static void emit_sprite(const VgsVertLatch *v0, const VgsVertLatch *v1) {
-    if (g_vgs.batch_count + 6u > g_vgs.batch_cap) {
+    if (g_vgs.batch_count > 0u && !g_vgs.batch_is_quads) {
         vgs_flush();
     }
-    /* PS2 SPRITE uses v0=(x0,y0,s0,t0), v1=(x1,y1,s1,t1,z,rgba,fog) -> axis-aligned quad */
+    vgs_backend_ensure_batch_space(4u);
+    g_vgs.batch_is_quads = true;
+
+    /* PS2 SPRITE uses v0=(x0,y0,s0,t0), v1=(x1,y1,s1,t1,z,rgba,fog) -> 4-vert indexed quad */
     VgsVertLatch tl = *v0;
     VgsVertLatch tr = *v1;
     VgsVertLatch bl = *v1;
@@ -83,24 +85,21 @@ static void emit_sprite(const VgsVertLatch *v0, const VgsVertLatch *v1) {
     bl.x = v0->x; bl.y = v1->y; bl.s = s0; bl.t = t1; bl.q = 1.0f;
     br.s = s1; br.t = t1; br.q = 1.0f;
 
+    /* Static quad IBO triangulates [0,1,2, 2,1,3] = (tl,tr,bl), (bl,tr,br) -> 33% less vertex data */
     emit_gpu_vertex(&tl, &br);
     emit_gpu_vertex(&tr, &br);
     emit_gpu_vertex(&bl, &br);
-
-    emit_gpu_vertex(&tr, &br);
     emit_gpu_vertex(&br, &br);
-    emit_gpu_vertex(&bl, &br);
     g_vgs.stats.primitives_submitted++;
 }
 
 static void emit_line_as_quad(const VgsVertLatch *v0, const VgsVertLatch *v1, bool iip) {
-    /* Expand 1-pixel GS line to thin 2-triangle quad so all primitives batch into TRIANGLES */
+    /* Expand 1-pixel GS line to 4-vert indexed thin quad */
     float dx = v1->x - v0->x;
     float dy = v1->y - v0->y;
     float nx = 0.0f, ny = 0.5f;
     float len2 = dx * dx + dy * dy;
     if (len2 > 1e-6f) {
-        /* Approximate 0.5px perpendicular offset without sqrtf overhead if axis-aligned */
         float ax = dx < 0.0f ? -dx : dx;
         float ay = dy < 0.0f ? -dy : dy;
         float inv = 0.5f / (ax > ay ? ax : ay);
@@ -113,13 +112,14 @@ static void emit_line_as_quad(const VgsVertLatch *v0, const VgsVertLatch *v1, bo
     c.x -= nx; c.y -= ny;
     d.x += nx; d.y += ny;
     const VgsVertLatch *c0 = iip ? v0 : v1;
-    if (g_vgs.batch_count + 6u > g_vgs.batch_cap) vgs_flush();
+    if (g_vgs.batch_count > 0u && !g_vgs.batch_is_quads) vgs_flush();
+    vgs_backend_ensure_batch_space(4u);
+    g_vgs.batch_is_quads = true;
+    /* [0]=a, [1]=c, [2]=b, [3]=d -> IBO [0,1,2, 2,1,3] = (a,c,b), (b,c,d) */
     emit_gpu_vertex(&a, c0);
     emit_gpu_vertex(&c, v1);
     emit_gpu_vertex(&b, c0);
-    emit_gpu_vertex(&c, v1);
     emit_gpu_vertex(&d, v1);
-    emit_gpu_vertex(&b, c0);
     g_vgs.stats.primitives_submitted++;
 }
 
@@ -129,13 +129,13 @@ static void emit_point_as_quad(const VgsVertLatch *v) {
     tr.x += 0.5f; tr.y -= 0.5f;
     bl.x -= 0.5f; bl.y += 0.5f;
     br.x += 0.5f; br.y += 0.5f;
-    if (g_vgs.batch_count + 6u > g_vgs.batch_cap) vgs_flush();
+    if (g_vgs.batch_count > 0u && !g_vgs.batch_is_quads) vgs_flush();
+    vgs_backend_ensure_batch_space(4u);
+    g_vgs.batch_is_quads = true;
     emit_gpu_vertex(&tl, v);
     emit_gpu_vertex(&tr, v);
     emit_gpu_vertex(&bl, v);
-    emit_gpu_vertex(&tr, v);
     emit_gpu_vertex(&br, v);
-    emit_gpu_vertex(&bl, v);
     g_vgs.stats.primitives_submitted++;
 }
 
@@ -153,14 +153,12 @@ void vgs_kick_vertex_internal(uint16_t x_12_4, uint16_t y_12_4,
     VgsVertLatch v;
     v.x = (float)((int32_t)x_12_4 - (int32_t)c->xyoffset.ofx) * (1.0f / 16.0f);
     v.y = (float)((int32_t)y_12_4 - (int32_t)c->xyoffset.ofy) * (1.0f / 16.0f);
-    v.z = z_raw_to_norm(z_raw, c->zbuf.psm);
+    v.z = (float)(z_raw & c->z_mask) * c->inv_z_max;
 
     if (p->fst) {
-        /* UV mode: 10.4 fixed-point texel coordinates -> normalized [0..1] with q=1.0 */
-        float inv_w = 1.0f / (float)(1u << c->tex0.tw);
-        float inv_h = 1.0f / (float)(1u << c->tex0.th);
-        v.s = ((float)g_vgs.cur_u * (1.0f / 16.0f)) * inv_w;
-        v.t = ((float)g_vgs.cur_v * (1.0f / 16.0f)) * inv_h;
+        /* UV mode: 10.4 fixed-point texel coordinates -> normalized [0..1] using cached reciprocals */
+        v.s = ((float)g_vgs.cur_u * (1.0f / 16.0f)) * c->inv_tex_w;
+        v.t = ((float)g_vgs.cur_v * (1.0f / 16.0f)) * c->inv_tex_h;
         v.q = 1.0f;
     } else {
         /* STQ mode: perspective-correct coordinates */

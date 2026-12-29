@@ -65,6 +65,121 @@ static inline uint32_t vgs_page_stride_128(uint32_t bw) {
     return (p == 0u) ? 1u : p;
 }
 
+static void vgs_mark_rect_page_bits(uint64_t bits[8], uint32_t bp, uint32_t bw, VgsPsm psm,
+                                    uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (w == 0u || h == 0u) return;
+    uint32_t pw_shift = 6u, ph_shift = 5u;
+    uint32_t stride = vgs_page_stride_64(bw);
+    switch (psm) {
+        case VGS_PSM_CT16:
+        case VGS_PSM_CT16S:
+        case VGS_PSM_Z16:
+        case VGS_PSM_Z16S:
+            pw_shift = 6u; ph_shift = 6u; stride = vgs_page_stride_64(bw);
+            break;
+        case VGS_PSM_T8:
+            pw_shift = 7u; ph_shift = 6u; stride = vgs_page_stride_128(bw);
+            break;
+        case VGS_PSM_T4:
+            pw_shift = 7u; ph_shift = 7u; stride = vgs_page_stride_128(bw);
+            break;
+        default: /* CT32, CT24, Z32, Z24, T8H, T4HL, T4HH */
+            pw_shift = 6u; ph_shift = 5u; stride = vgs_page_stride_64(bw);
+            break;
+    }
+
+    uint32_t px0 = x >> pw_shift;
+    uint32_t px1 = (x + w - 1u) >> pw_shift;
+    uint32_t py0 = y >> ph_shift;
+    uint32_t py1 = (y + h - 1u) >> ph_shift;
+    uint32_t base_page = bp >> 5;
+    bool unaligned_bp = ((bp & 31u) != 0u);
+
+    for (uint32_t py = py0; py <= py1; ++py) {
+        uint32_t row_off = py * stride;
+        for (uint32_t px = px0; px <= px1; ++px) {
+            uint32_t p0 = (base_page + row_off + px) & (VGS_VRAM_PAGES - 1u);
+            bits[p0 >> 6] |= (1ull << (p0 & 63u));
+            if (unaligned_bp) {
+                uint32_t p1 = (p0 + 1u) & (VGS_VRAM_PAGES - 1u);
+                bits[p1 >> 6] |= (1ull << (p1 & 63u));
+            }
+        }
+    }
+}
+
+void vgs_vram_dirty_rect(uint32_t bp, uint32_t bw, VgsPsm psm,
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    uint64_t bits[8];
+    memset(bits, 0, sizeof(bits));
+    vgs_mark_rect_page_bits(bits, bp, bw, psm, x, y, w, h);
+    for (uint32_t word = 0u; word < 8u; ++word) {
+        uint64_t m = bits[word];
+        while (m != 0ull) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(m);
+            g_vgs.page_gen[(word << 6) | bit]++;
+            m &= (m - 1ull);
+        }
+    }
+}
+
+static uint64_t vgs_hash_page_bits(const uint64_t bits[8]) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (uint32_t word = 0u; word < 8u; ++word) {
+        uint64_t m = bits[word];
+        while (m != 0ull) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(m);
+            uint32_t p = (word << 6) | bit;
+            h ^= ((uint64_t)g_vgs.page_gen[p] | ((uint64_t)p << 32));
+            h *= 0x100000001B3ull;
+            m &= (m - 1ull);
+        }
+    }
+    return h;
+}
+
+static void vgs_mark_clut_page_bits(uint64_t bits[8], const VgsTex0 *tex0) {
+    bool is_4bit = (tex0->psm == VGS_PSM_T4 || tex0->psm == VGS_PSM_T4HL || tex0->psm == VGS_PSM_T4HH);
+    VgsPsm cpsm = tex0->cpsm;
+    if (cpsm != VGS_PSM_CT32 && cpsm != VGS_PSM_CT16 && cpsm != VGS_PSM_CT16S) {
+        cpsm = VGS_PSM_CT32;
+    }
+    if (tex0->csm == 0u) {
+        /* CSM1: 8x2 (T4 csa=0) or 16x16 (T8 / T4 csa>0) at bw=1 */
+        uint32_t cw = (is_4bit && tex0->csa == 0u) ? 8u : 16u;
+        uint32_t ch = (is_4bit && tex0->csa == 0u) ? 2u : 16u;
+        vgs_mark_rect_page_bits(bits, tex0->cbp, 1u, cpsm, 0u, 0u, cw, ch);
+    } else {
+        /* CSM2: linear strip of 16 or 256 entries offset by csa*16 */
+        uint32_t entries = is_4bit ? 16u : 256u;
+        uint32_t x0 = (uint32_t)tex0->csa * 16u;
+        vgs_mark_rect_page_bits(bits, tex0->cbp, 1u, cpsm, x0, 0u, entries, 1u);
+    }
+}
+
+uint64_t vgs_vram_clut_page_sig(const VgsTex0 *tex0) {
+    if (!tex0) return 0ull;
+    uint64_t bits[8];
+    memset(bits, 0, sizeof(bits));
+    vgs_mark_clut_page_bits(bits, tex0);
+    return vgs_hash_page_bits(bits);
+}
+
+uint64_t vgs_vram_tex_page_sig(const VgsTex0 *tex0) {
+    if (!tex0) return 0ull;
+    uint64_t bits[8];
+    memset(bits, 0, sizeof(bits));
+    uint32_t w = 1u << (tex0->tw > 10u ? 10u : tex0->tw);
+    uint32_t h = 1u << (tex0->th > 10u ? 10u : tex0->th);
+    vgs_mark_rect_page_bits(bits, tex0->tbp0, tex0->tbw, tex0->psm, 0u, 0u, w, h);
+    bool paletted = (tex0->psm == VGS_PSM_T8 || tex0->psm == VGS_PSM_T8H ||
+                     tex0->psm == VGS_PSM_T4 || tex0->psm == VGS_PSM_T4HL || tex0->psm == VGS_PSM_T4HH);
+    if (paletted) {
+        vgs_mark_clut_page_bits(bits, tex0);
+    }
+    return vgs_hash_page_bits(bits);
+}
+
 uint8_t *vgs_vram_ptr(void) {
     return g_vgs.vram;
 }
@@ -286,6 +401,7 @@ VgsResult vgs_vram_upload_rect(uint8_t *vram, uint32_t dbp, uint32_t dbw, VgsPsm
     }
     if (vram == g_vgs.vram && g_vgs.initialized) {
         g_vgs.vram_gen++;
+        vgs_vram_dirty_rect(dbp, dbw, dpsm, dsax, dsay, rrw, rrh);
     }
     return VGS_OK;
 }
@@ -309,6 +425,7 @@ VgsResult vgs_vram_copy_local(uint8_t *vram,
     }
     if (vram == g_vgs.vram && g_vgs.initialized) {
         g_vgs.vram_gen++;
+        vgs_vram_dirty_rect(dbp, dbw, dpsm, dsax, dsay, rrw, rrh);
     }
     return VGS_OK;
 }
@@ -396,7 +513,7 @@ void vgs_vram_decode_clut(const uint8_t *vram, const VgsTex0 *tex0, const VgsTex
 
 typedef struct {
     bool     valid;
-    uint32_t vram_gen;
+    uint64_t page_sig;
     uint64_t key;
     uint32_t rgba[256];
 } VgsClutCacheSlot;
@@ -421,16 +538,16 @@ static const uint32_t *vgs_get_cached_clut(const uint8_t *vram, const VgsTex0 *t
                        ((uint64_t)(texa ? texa->ta0 : 0u) << 28) |
                        ((uint64_t)(texa ? texa->ta1 : 0x80u) << 36) |
                        ((uint64_t)((texa && texa->aem) ? 1u : 0u) << 44);
-        uint32_t gen = g_vgs.vram_gen;
+        uint64_t sig = vgs_vram_clut_page_sig(tex0);
         for (uint32_t i = 0u; i < 4u; ++i) {
-            if (s_clut_cache[i].valid && s_clut_cache[i].vram_gen == gen && s_clut_cache[i].key == key) {
+            if (s_clut_cache[i].valid && s_clut_cache[i].page_sig == sig && s_clut_cache[i].key == key) {
                 return s_clut_cache[i].rgba;
             }
         }
         VgsClutCacheSlot *slot = &s_clut_cache[s_clut_rr++ & 3u];
         vgs_vram_decode_clut(vram, tex0, texa, slot->rgba);
         slot->valid    = true;
-        slot->vram_gen = gen;
+        slot->page_sig = sig;
         slot->key      = key;
         return slot->rgba;
     }
@@ -824,6 +941,9 @@ static void vgs_hwreg_commit_pixel(uint32_t px) {
             x->active = false;
             x->carry_len = 0u;
             g_vgs.vram_gen++;
+            vgs_vram_dirty_rect(g_vgs.bitbltbuf.dbp, g_vgs.bitbltbuf.dbw, g_vgs.bitbltbuf.dpsm,
+                                g_vgs.trxpos.dsax, g_vgs.trxpos.dsay,
+                                g_vgs.trxreg.rrw, g_vgs.trxreg.rrh);
             g_vgs.stats.vram_uploads++;
         }
     }
