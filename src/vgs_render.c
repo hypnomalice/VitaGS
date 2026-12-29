@@ -45,7 +45,6 @@ void vgs_backend_flush_batch(const VgsGpuVertex *verts, uint32_t vert_count) {
 
 typedef struct {
     VgxmShader *shader;
-    VgxmUniform u_vp;         /* float4(inv_half_w, inv_half_h, 0, 0) */
     VgxmUniform u_fog_col;    /* float4(fog_r, fog_g, fog_b, fog_enable) */
     VgxmUniform u_gs_params;  /* float4(tfx, tcc, alpha_scale, fix_alpha) */
     VgxmUniform u_atest;      /* float4(atst, aref_norm, 0, 0) */
@@ -53,9 +52,13 @@ typedef struct {
     VgxmUniform u_clamp_rect; /* float4(minu, maxu, minv, maxv) */
 } VgsShaderProg;
 
+#define VGS_PIPE_HT_SIZE 256u
+#define VGS_TEX_HT_SIZE  256u
+
 typedef struct {
     bool          used;
     uint32_t      key;
+    uint32_t      last_used;
     VgxmPipeline *pipe;
 } VgsPipeEntry;
 
@@ -65,6 +68,7 @@ typedef struct {
     uint64_t          key_hi;
     uint32_t          vram_gen;
     uint32_t          last_used;
+    uint32_t          last_frame;
     uint32_t          w, h;
     VgxmTextureFormat fmt;
     VgxmTexture      *tex;
@@ -78,6 +82,7 @@ typedef struct {
     uint32_t    target_w;
     uint32_t    target_h;
     uint32_t    last_cleared_frame;
+    uint32_t    last_used;
     VgxmTarget *target;
 } VgsTargetEntry;
 
@@ -88,7 +93,12 @@ static struct {
     VgsShaderProg  frag[6];
 
     VgsPipeEntry   pipes[VGS_MAX_PIPELINES];
+    uint8_t        pipe_ht[VGS_PIPE_HT_SIZE]; /* slot+1, 0=empty */
+    uint32_t       last_pipe_key;
+    VgxmPipeline  *last_pipe;
+
     VgsTexEntry    tex_cache[VGS_MAX_TEX_CACHE];
+    uint8_t        tex_ht[VGS_TEX_HT_SIZE];   /* slot+1, 0=empty */
     VgsTargetEntry targets[VGS_MAX_TARGETS];
     uint32_t       lru_clock;
     uint32_t       frame_id;
@@ -187,8 +197,9 @@ static VgsMappedBlend map_gs_blend(bool abe, const VgsAlpha *al, uint32_t fbmsk)
     }
 
     if (is_ad) hash |= 0x10u;
-    if (is_fix) {
-        /* Preserve destination alpha if we repurposed o_color.a for FIX factor */
+    if (is_fix || out.scale_src_alpha) {
+        /* Preserve destination alpha when o_color.a was repurposed for FIX or 2x-scaled As,
+         * preventing doubled alpha writes into the framebuffer. */
         out.color_mask &= (uint8_t)~VGXM_COLOR_MASK_A;
     }
 
@@ -271,6 +282,7 @@ void vgs_backend_texflush(void) {
 static VgsTargetEntry *find_or_create_target(uint16_t fbp, const VgsFrame *frame) {
     for (uint32_t i = 0; i < g_vgs.desc.max_targets; ++i) {
         if (s_rt.targets[i].used && s_rt.targets[i].fbp == fbp) {
+            s_rt.targets[i].last_used = ++s_rt.lru_clock;
             return &s_rt.targets[i];
         }
     }
@@ -295,12 +307,18 @@ static VgsTargetEntry *find_or_create_target(uint16_t fbp, const VgsFrame *frame
     th = (th + 15u) & ~15u;
 
     int slot = -1;
+    int lru_slot = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < g_vgs.desc.max_targets; ++i) {
         if (!s_rt.targets[i].used) { slot = (int)i; break; }
+        if (s_rt.targets[i].target != s_rt.active_target && s_rt.targets[i].last_used < oldest) {
+            oldest = s_rt.targets[i].last_used;
+            lru_slot = (int)i;
+        }
     }
     if (slot < 0) {
-        slot = 0;
-        if (s_rt.targets[0].target) vgxm_target_destroy(s_rt.targets[0].target);
+        slot = lru_slot;
+        if (s_rt.targets[slot].target) vgxm_target_destroy(s_rt.targets[slot].target);
     }
 
     VgxmTargetDesc td;
@@ -308,16 +326,22 @@ static VgsTargetEntry *find_or_create_target(uint16_t fbp, const VgsFrame *frame
     td.with_depth = true;
     td.scenes_per_frame = 4u;
     VgxmTarget *tgt = vgxm_target_create(&td);
-    if (!tgt) return NULL;
+    if (!tgt) {
+        s_rt.targets[slot].used = false;
+        s_rt.targets[slot].target = NULL;
+        return NULL;
+    }
 
     VgsTargetEntry *e = &s_rt.targets[slot];
-    e->used      = true;
-    e->fbp       = fbp;
-    e->logical_w = log_w;
-    e->logical_h = log_h;
-    e->target_w  = tw;
-    e->target_h  = th;
-    e->target    = tgt;
+    e->used               = true;
+    e->fbp                = fbp;
+    e->logical_w          = log_w;
+    e->logical_h          = log_h;
+    e->target_w           = tw;
+    e->target_h           = th;
+    e->last_cleared_frame = 0u;
+    e->last_used          = ++s_rt.lru_clock;
+    e->target             = tgt;
     return e;
 }
 
@@ -399,20 +423,73 @@ VgsResult vgs_backend_end_frame(void) {
     return VGS_OK;
 }
 
+static inline uint32_t hash_u32(uint32_t k) {
+    k ^= k >> 16;
+    k *= 0x7FEB352Du;
+    k ^= k >> 15;
+    return k;
+}
+
+static inline uint32_t hash_tex_key(uint64_t lo, uint64_t hi) {
+    uint64_t h = lo ^ (hi * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    return (uint32_t)h;
+}
+
+static void pipe_ht_rebuild(void) {
+    memset(s_rt.pipe_ht, 0, sizeof(s_rt.pipe_ht));
+    for (uint32_t i = 0; i < VGS_MAX_PIPELINES; ++i) {
+        if (!s_rt.pipes[i].used) continue;
+        uint32_t h = hash_u32(s_rt.pipes[i].key) & (VGS_PIPE_HT_SIZE - 1u);
+        while (s_rt.pipe_ht[h] != 0u) h = (h + 1u) & (VGS_PIPE_HT_SIZE - 1u);
+        s_rt.pipe_ht[h] = (uint8_t)(i + 1u);
+    }
+}
+
+static void tex_ht_rebuild(void) {
+    memset(s_rt.tex_ht, 0, sizeof(s_rt.tex_ht));
+    for (uint32_t i = 0; i < g_vgs.desc.max_tex_cache; ++i) {
+        if (!s_rt.tex_cache[i].used) continue;
+        uint32_t h = hash_tex_key(s_rt.tex_cache[i].key_lo, s_rt.tex_cache[i].key_hi) & (VGS_TEX_HT_SIZE - 1u);
+        while (s_rt.tex_ht[h] != 0u) h = (h + 1u) & (VGS_TEX_HT_SIZE - 1u);
+        s_rt.tex_ht[h] = (uint8_t)(i + 1u);
+    }
+}
+
 static VgxmPipeline *get_or_create_pipeline(VgsShaderTier tier, const VgsMappedBlend *mb) {
     uint32_t key = ((uint32_t)tier) |
                    ((uint32_t)mb->blend_hash << 4) |
                    ((uint32_t)mb->color_mask << 12) |
                    ((uint32_t)(mb->enabled ? 1u : 0u) << 16);
 
-    int free_slot = -1;
-    for (uint32_t i = 0; i < VGS_MAX_PIPELINES; ++i) {
-        if (s_rt.pipes[i].used && s_rt.pipes[i].key == key) {
-            return s_rt.pipes[i].pipe;
-        }
-        if (!s_rt.pipes[i].used && free_slot < 0) free_slot = (int)i;
+    if (s_rt.last_pipe && s_rt.last_pipe_key == key) {
+        return s_rt.last_pipe;
     }
-    if (free_slot < 0) return NULL;
+
+    uint32_t h = hash_u32(key) & (VGS_PIPE_HT_SIZE - 1u);
+    while (s_rt.pipe_ht[h] != 0u) {
+        uint32_t idx = (uint32_t)s_rt.pipe_ht[h] - 1u;
+        if (s_rt.pipes[idx].used && s_rt.pipes[idx].key == key) {
+            s_rt.pipes[idx].last_used = ++s_rt.lru_clock;
+            s_rt.last_pipe_key = key;
+            s_rt.last_pipe     = s_rt.pipes[idx].pipe;
+            return s_rt.pipes[idx].pipe;
+        }
+        h = (h + 1u) & (VGS_PIPE_HT_SIZE - 1u);
+    }
+
+    int slot = -1;
+    int lru_slot = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < VGS_MAX_PIPELINES; ++i) {
+        if (!s_rt.pipes[i].used) { slot = (int)i; break; }
+        if (s_rt.pipes[i].last_used < oldest) {
+            oldest = s_rt.pipes[i].last_used;
+            lru_slot = (int)i;
+        }
+    }
 
     VgxmPipelineDesc pd;
     vgxm_pipeline_desc_defaults(&pd);
@@ -465,9 +542,26 @@ static VgxmPipeline *get_or_create_pipeline(VgsShaderTier tier, const VgsMappedB
     VgxmPipeline *pipe = vgxm_pipeline_create(&pd);
     if (!pipe) return NULL;
 
-    s_rt.pipes[free_slot].used = true;
-    s_rt.pipes[free_slot].key  = key;
-    s_rt.pipes[free_slot].pipe = pipe;
+    bool evicted = (slot < 0);
+    if (evicted) {
+        slot = lru_slot;
+        if (s_rt.pipes[slot].pipe) {
+            if (s_rt.last_pipe == s_rt.pipes[slot].pipe) s_rt.last_pipe = NULL;
+            vgxm_pipeline_destroy(s_rt.pipes[slot].pipe);
+        }
+    }
+
+    s_rt.pipes[slot].used      = true;
+    s_rt.pipes[slot].key       = key;
+    s_rt.pipes[slot].last_used = ++s_rt.lru_clock;
+    s_rt.pipes[slot].pipe      = pipe;
+    if (evicted) {
+        pipe_ht_rebuild();
+    } else {
+        s_rt.pipe_ht[h] = (uint8_t)(slot + 1u);
+    }
+    s_rt.last_pipe_key = key;
+    s_rt.last_pipe     = pipe;
     g_vgs.stats.pipeline_creates++;
     return pipe;
 }
@@ -479,6 +573,7 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
         for (uint32_t i = 0; i < g_vgs.desc.max_targets; ++i) {
             if (s_rt.targets[i].used && s_rt.targets[i].fbp == page &&
                 s_rt.targets[i].target != s_rt.active_target) {
+                s_rt.targets[i].last_used = ++s_rt.lru_clock;
                 g_vgs.stats.rtt_tex_binds++;
                 return vgxm_target_texture(s_rt.targets[i].target);
             }
@@ -500,22 +595,15 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
 
     s_rt.lru_clock++;
     int match_slot = -1;
-    int lru_slot   = 0;
-    uint32_t oldest = 0xFFFFFFFFu;
-
-    for (uint32_t i = 0; i < g_vgs.desc.max_tex_cache; ++i) {
-        VgsTexEntry *e = &s_rt.tex_cache[i];
+    uint32_t th = hash_tex_key(key_lo, key_hi) & (VGS_TEX_HT_SIZE - 1u);
+    while (s_rt.tex_ht[th] != 0u) {
+        uint32_t idx = (uint32_t)s_rt.tex_ht[th] - 1u;
+        VgsTexEntry *e = &s_rt.tex_cache[idx];
         if (e->used && e->key_lo == key_lo && e->key_hi == key_hi) {
-            match_slot = (int)i;
+            match_slot = (int)idx;
             break;
         }
-        if (!e->used) {
-            lru_slot = (int)i;
-            oldest = 0u;
-        } else if (e->last_used < oldest) {
-            oldest = e->last_used;
-            lru_slot = (int)i;
-        }
+        th = (th + 1u) & (VGS_TEX_HT_SIZE - 1u);
     }
 
     VgxmFilter min_f = (c->tex1.mmin == 0u || c->tex1.mmin == 2u || c->tex1.mmin == 4u)
@@ -526,15 +614,16 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
 
     if (match_slot >= 0 && s_rt.tex_cache[match_slot].vram_gen == g_vgs.vram_gen) {
         VgsTexEntry *e = &s_rt.tex_cache[match_slot];
-        e->last_used = s_rt.lru_clock;
+        e->last_used  = s_rt.lru_clock;
+        e->last_frame = s_rt.frame_id;
         vgxm_texture_set_sampler(e->tex, min_f, mag_f, wrap_u, wrap_v);
         g_vgs.stats.tex_cache_hits++;
         return e->tex;
     }
 
     g_vgs.stats.tex_cache_misses++;
-    uint32_t w = 1u << c->tex0.tw;
-    uint32_t h = 1u << c->tex0.th;
+    uint32_t w = 1u << (c->tex0.tw > 10u ? 10u : c->tex0.tw);
+    uint32_t h = 1u << (c->tex0.th > 10u ? 10u : c->tex0.th);
     uint32_t pixels = w * h;
     if (pixels > s_rt.decode_scratch_pixels) {
         uint32_t *nb = (uint32_t *)realloc(s_rt.decode_scratch, (size_t)pixels * sizeof(uint32_t));
@@ -573,9 +662,34 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
         }
     }
 
-    int slot = (match_slot >= 0) ? match_slot : lru_slot;
+    int slot = match_slot;
+    bool evicted = false;
+    if (slot < 0) {
+        int lru_slot = 0;
+        uint32_t oldest = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < g_vgs.desc.max_tex_cache; ++i) {
+            VgsTexEntry *cand = &s_rt.tex_cache[i];
+            if (!cand->used) {
+                slot = (int)i;
+                break;
+            }
+            if (cand->last_used < oldest) {
+                oldest = cand->last_used;
+                lru_slot = (int)i;
+            }
+        }
+        if (slot < 0) {
+            slot = lru_slot;
+            evicted = true;
+        }
+    }
+
     VgsTexEntry *e = &s_rt.tex_cache[slot];
-    if (e->used && e->tex && e->w == w && e->h == h && e->fmt == want_fmt) {
+    /* CRITICAL TBDR safety: never overwrite texels or palette in-place on a texture
+     * referenced in the current or recent 3 in-flight frames (triple-buffered SGX543 TBDR).
+     * Destroy into VitaGXM's deferred ring and allocate a fresh texture instead. */
+    bool in_flight = e->used && e->tex && ((s_rt.frame_id - e->last_frame) < 4u);
+    if (e->used && e->tex && !in_flight && e->w == w && e->h == h && e->fmt == want_fmt) {
         vgxm_texture_update(e->tex, 0u, upload_data, upload_bytes);
         if (pal_ptr) {
             vgxm_texture_set_palette(e->tex, pal_ptr);
@@ -600,6 +714,7 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
         e->tex = vgxm_texture_create(&td);
         if (!e->tex) {
             e->used = false;
+            tex_ht_rebuild();
             return NULL;
         }
         e->w   = w;
@@ -608,11 +723,17 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
     }
 
     vgxm_texture_set_sampler(e->tex, min_f, mag_f, wrap_u, wrap_v);
-    e->used      = true;
-    e->key_lo    = key_lo;
-    e->key_hi    = key_hi;
-    e->vram_gen  = g_vgs.vram_gen;
-    e->last_used = s_rt.lru_clock;
+    e->used       = true;
+    e->key_lo     = key_lo;
+    e->key_hi     = key_hi;
+    e->vram_gen   = g_vgs.vram_gen;
+    e->last_used  = s_rt.lru_clock;
+    e->last_frame = s_rt.frame_id;
+    if (evicted) {
+        tex_ht_rebuild();
+    } else if (match_slot < 0) {
+        s_rt.tex_ht[th] = (uint8_t)(slot + 1u);
+    }
     return e->tex;
 }
 

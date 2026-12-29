@@ -104,6 +104,7 @@ void           vgs_kick_vertex_internal(uint16_t x_12_4, uint16_t y_12_4,
                                         uint32_t z_raw, bool has_fog,
                                         uint8_t fog, bool adc);
 void           vgs_hwreg_write(uint64_t val);
+void           vgs_vram_reset_caches(void);
 
 /* Backend hooks (implemented in vgs_render.c) */
 VgsResult      vgs_backend_init(void);

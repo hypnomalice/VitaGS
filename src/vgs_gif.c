@@ -62,11 +62,26 @@ static void emit_sprite(const VgsVertLatch *v0, const VgsVertLatch *v1) {
     VgsVertLatch bl = *v1;
     VgsVertLatch br = *v1;
 
+    /* Resolve STQ perspective divide when FST==0 and q!=1.0 so sprite corners keep true UVs */
+    float s0 = v0->s, t0 = v0->t;
+    float s1 = v1->s, t1 = v1->t;
+    if (v0->q != 1.0f && v0->q != 0.0f) {
+        float inv_q0 = 1.0f / v0->q;
+        s0 *= inv_q0;
+        t0 *= inv_q0;
+    }
+    if (v1->q != 1.0f && v1->q != 0.0f) {
+        float inv_q1 = 1.0f / v1->q;
+        s1 *= inv_q1;
+        t1 *= inv_q1;
+    }
+
     /* Depth, color, and fog of a PS2 SPRITE always come from the second (provoking) vertex */
-    tl.z = v1->z; tl.r = v1->r; tl.g = v1->g; tl.b = v1->b; tl.a = v1->a; tl.fog = v1->fog; tl.q = 1.0f;
-    tr.x = v1->x; tr.y = v0->y; tr.s = v1->s; tr.t = v0->t; tr.q = 1.0f;
-    bl.x = v0->x; bl.y = v1->y; bl.s = v0->s; bl.t = v1->t; bl.q = 1.0f;
-    br.q = 1.0f;
+    tl.z = v1->z; tl.r = v1->r; tl.g = v1->g; tl.b = v1->b; tl.a = v1->a; tl.fog = v1->fog;
+    tl.s = s0; tl.t = t0; tl.q = 1.0f;
+    tr.x = v1->x; tr.y = v0->y; tr.s = s1; tr.t = t0; tr.q = 1.0f;
+    bl.x = v0->x; bl.y = v1->y; bl.s = s0; bl.t = t1; bl.q = 1.0f;
+    br.s = s1; br.t = t1; br.q = 1.0f;
 
     emit_gpu_vertex(&tl, &br);
     emit_gpu_vertex(&tr, &br);

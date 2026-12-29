@@ -284,6 +284,9 @@ VgsResult vgs_vram_upload_rect(uint8_t *vram, uint32_t dbp, uint32_t dbw, VgsPsm
             vgs_vram_write_pixel(vram, dbp, dbw, dpsm, dsax + x, dsay + y, px);
         }
     }
+    if (vram == g_vgs.vram && g_vgs.initialized) {
+        g_vgs.vram_gen++;
+    }
     return VGS_OK;
 }
 
@@ -303,6 +306,9 @@ VgsResult vgs_vram_copy_local(uint8_t *vram,
             uint32_t val = vgs_vram_read_pixel(vram, sbp, sbw, spsm, ssax + x, ssay + y);
             vgs_vram_write_pixel(vram, dbp, dbw, dpsm, dsax + x, dsay + y, val);
         }
+    }
+    if (vram == g_vgs.vram && g_vgs.initialized) {
+        g_vgs.vram_gen++;
     }
     return VGS_OK;
 }
@@ -398,6 +404,11 @@ typedef struct {
 static VgsClutCacheSlot s_clut_cache[4];
 static uint32_t         s_clut_rr = 0u;
 
+void vgs_vram_reset_caches(void) {
+    memset(s_clut_cache, 0, sizeof(s_clut_cache));
+    s_clut_rr = 0u;
+}
+
 static const uint32_t *vgs_get_cached_clut(const uint8_t *vram, const VgsTex0 *tex0,
                                            const VgsTexa *texa, uint32_t scratch[256]) {
     if (vram == g_vgs.vram && g_vgs.initialized) {
@@ -433,6 +444,42 @@ static inline void store4_rgba(uint32_t *dst, uint32_t p0, uint32_t p1, uint32_t
     dst[2] = p2;
     dst[3] = p3;
 }
+
+#ifdef __ARM_NEON
+static inline void expand_ct16_8px_neon(uint32_t *dst, const uint16_t raw[8], const VgsTexa *texa) {
+    uint16x8_t v = vld1q_u16(raw);
+    uint16x8_t m5 = vdupq_n_u16(0x1Fu);
+    uint16x8_t r5 = vandq_u16(v, m5);
+    uint16x8_t g5 = vandq_u16(vshrq_n_u16(v, 5), m5);
+    uint16x8_t b5 = vandq_u16(vshrq_n_u16(v, 10), m5);
+    uint8x8_t r8 = vmovn_u16(vorrq_u16(vshlq_n_u16(r5, 3), vshrq_n_u16(r5, 2)));
+    uint8x8_t g8 = vmovn_u16(vorrq_u16(vshlq_n_u16(g5, 3), vshrq_n_u16(g5, 2)));
+    uint8x8_t b8 = vmovn_u16(vorrq_u16(vshlq_n_u16(b5, 3), vshrq_n_u16(b5, 2)));
+
+    uint8_t ta0 = texa ? texa->ta0 : 0x00u;
+    uint8_t ta1 = texa ? texa->ta1 : 0x80u;
+    uint8x8_t a1_mask = vmovn_u16(vtstq_u16(v, vdupq_n_u16(0x8000u)));
+    uint8x8_t a_low = vdup_n_u8(ta0);
+    if (texa && texa->aem) {
+        uint8x8_t rgb_zero = vmovn_u16(vceqq_u16(vandq_u16(v, vdupq_n_u16(0x7FFFu)), vdupq_n_u16(0u)));
+        a_low = vbic_u8(a_low, rgb_zero);
+    }
+    uint8x8_t a8 = vbsl_u8(a1_mask, vdup_n_u8(ta1), a_low);
+    uint8x8x4_t rgba = { { r8, g8, b8, a8 } };
+    vst4_u8((uint8_t *)dst, rgba);
+}
+
+static inline void expand_ct24_4px_neon(uint32_t *dst, const uint32_t raw[4], const VgsTexa *texa) {
+    uint32x4_t rgb = vandq_u32(vld1q_u32(raw), vdupq_n_u32(0x00FFFFFFu));
+    uint32_t ta0_sh = ((uint32_t)(texa ? texa->ta0 : 0x80u)) << 24;
+    uint32x4_t alpha = vdupq_n_u32(ta0_sh);
+    if (texa && texa->aem) {
+        uint32x4_t z = vceqq_u32(rgb, vdupq_n_u32(0u));
+        alpha = vbicq_u32(alpha, z);
+    }
+    vst1q_u32(dst, vorrq_u32(rgb, alpha));
+}
+#endif
 
 VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const VgsTexa *texa,
                                 uint32_t *out_rgba) {
@@ -519,6 +566,84 @@ VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const 
                         uint32_t cx = i ^ (byte_xor << 1);
                         uint8_t b = src[col_lut[cx >> 1]];
                         row[bx + i] = clut[(cx & 1u) ? (b >> 4) : (b & 0x0Fu)];
+                    }
+                }
+            }
+        }
+        return VGS_OK;
+    }
+
+    if (tex0->psm == VGS_PSM_CT16 || tex0->psm == VGS_PSM_CT16S) {
+        bool is_s = (tex0->psm == VGS_PSM_CT16S);
+        uint32_t stride64 = vgs_page_stride_64(tex0->tbw);
+        uint32_t bp = tex0->tbp0;
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint32_t *row = out_rgba + (size_t)y * w;
+            uint32_t page_y = (y >> 6) * stride64;
+            uint32_t blk_row = (y >> 3) & 7u;
+            uint32_t col = (y >> 1) & 3u;
+            const uint8_t *hlut = kColHalf16[y & 1u];
+            for (uint32_t bx = 0u; bx < w; bx += 16u) {
+                uint32_t page = (bx >> 6) + page_y;
+                uint32_t blk  = is_s ? kBlock16S[blk_row][(bx >> 4) & 3u]
+                                     : kBlock16[blk_row][(bx >> 4) & 3u];
+                uint32_t base = (((bp + page * 32u + blk) * 128u + col * 32u) * 2u) & (VGS_VRAM_BYTES - 1u);
+                const uint8_t *src = vram + base;
+                if (bx + 16u <= w) {
+#ifdef __ARM_NEON
+                    uint16_t tmp0[8], tmp1[8];
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        tmp0[i] = read_u16_le(src + (size_t)hlut[i] * 2u);
+                        tmp1[i] = read_u16_le(src + (size_t)hlut[8u + i] * 2u);
+                    }
+                    expand_ct16_8px_neon(row + bx, tmp0, texa);
+                    expand_ct16_8px_neon(row + bx + 8u, tmp1, texa);
+#else
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        row[bx + i] = expand_ct16_to_rgba8(read_u16_le(src + (size_t)hlut[i] * 2u), texa);
+                    }
+#endif
+                } else {
+                    for (uint32_t i = 0u; bx + i < w; ++i) {
+                        row[bx + i] = expand_ct16_to_rgba8(read_u16_le(src + (size_t)hlut[i] * 2u), texa);
+                    }
+                }
+            }
+        }
+        return VGS_OK;
+    }
+
+    if (tex0->psm == VGS_PSM_CT24) {
+        uint32_t stride64 = vgs_page_stride_64(tex0->tbw);
+        uint32_t bp = tex0->tbp0;
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint32_t *row = out_rgba + (size_t)y * w;
+            uint32_t page_y = (y >> 5) * stride64;
+            uint32_t blk_row = (y >> 3) & 3u;
+            uint32_t col = (y >> 1) & 3u;
+            const uint8_t *wlut = kColWord32[y & 1u];
+            for (uint32_t bx = 0u; bx < w; bx += 8u) {
+                uint32_t page = (bx >> 6) + page_y;
+                uint32_t blk  = kBlock32[blk_row][(bx >> 3) & 7u];
+                uint32_t base = (((bp + page * 32u + blk) * 64u + col * 16u) * 4u) & (VGS_VRAM_BYTES - 1u);
+                const uint8_t *src = vram + base;
+                if (bx + 8u <= w) {
+#ifdef __ARM_NEON
+                    uint32_t tmp0[4], tmp1[4];
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        tmp0[i] = read_u32_le(src + (size_t)wlut[i] * 4u);
+                        tmp1[i] = read_u32_le(src + (size_t)wlut[4u + i] * 4u);
+                    }
+                    expand_ct24_4px_neon(row + bx, tmp0, texa);
+                    expand_ct24_4px_neon(row + bx + 4u, tmp1, texa);
+#else
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        row[bx + i] = expand_ct24_to_rgba8(read_u32_le(src + (size_t)wlut[i] * 4u), texa);
+                    }
+#endif
+                } else {
+                    for (uint32_t i = 0u; bx + i < w; ++i) {
+                        row[bx + i] = expand_ct24_to_rgba8(read_u32_le(src + (size_t)wlut[i] * 4u), texa);
                     }
                 }
             }

@@ -120,8 +120,58 @@ void vgs_vu_project_to_gs(const VgsVec4 *clip, VgsVuProjected *out_proj, uint32_
     float half_h = vp_h * 0.5f;
     float cx = vp_x + half_w;
     float cy = vp_y + half_h;
+    uint32_t i = 0u;
 
-    for (uint32_t i = 0; i < count; ++i) {
+#if VGS_HAVE_NEON
+    float32x4_t vcx    = vdupq_n_f32(cx);
+    float32x4_t vcy    = vdupq_n_f32(cy);
+    float32x4_t vhw    = vdupq_n_f32(half_w);
+    float32x4_t vhh    = vdupq_n_f32(half_h);
+    float32x4_t vzs    = vdupq_n_f32(z_scale);
+    float32x4_t vhalf  = vdupq_n_f32(0.5f);
+    float32x4_t vzero  = vdupq_n_f32(0.0f);
+    float32x4_t vone   = vdupq_n_f32(1.0f);
+    float32x4_t veps   = vdupq_n_f32(1e-4f);
+
+    for (; i + 4u <= count; i += 4u) {
+        float32x4x4_t c4 = vld4q_f32(&clip[i].x);
+        uint32x4_t bad = vcleq_f32(c4.val[3], veps);
+        float32x4_t safe_w = vbslq_f32(bad, vone, c4.val[3]);
+        /* 2 Newton-Raphson iterations give full IEEE FP32 reciprocal accuracy */
+        float32x4_t q = vrecpeq_f32(safe_w);
+        q = vmulq_f32(vrecpsq_f32(safe_w, q), q);
+        q = vmulq_f32(vrecpsq_f32(safe_w, q), q);
+
+        float32x4_t ndc_x = vmulq_f32(c4.val[0], q);
+        float32x4_t ndc_y = vmulq_f32(c4.val[1], q);
+        float32x4_t ndc_z = vmulq_f32(c4.val[2], q);
+
+        float32x4_t z_rev = vmulq_f32(vmlsq_f32(vhalf, ndc_z, vhalf), vzs);
+        z_rev = vmaxq_f32(vzero, vminq_f32(vzs, z_rev));
+
+        float32x4_t px = vbslq_f32(bad, vcx,   vmlaq_f32(vcx, ndc_x, vhw));
+        float32x4_t py = vbslq_f32(bad, vcy,   vmlsq_f32(vcy, ndc_y, vhh));
+        float32x4_t pz = vbslq_f32(bad, vzero, z_rev);
+        float32x4_t pq = vbslq_f32(bad, vone,  q);
+
+        float sx[4], sy[4], sz[4], sq[4];
+        uint32_t sbad[4];
+        vst1q_f32(sx, px);
+        vst1q_f32(sy, py);
+        vst1q_f32(sz, pz);
+        vst1q_f32(sq, pq);
+        vst1q_u32(sbad, bad);
+        for (uint32_t k = 0; k < 4u; ++k) {
+            out_proj[i + k].x   = sx[k];
+            out_proj[i + k].y   = sy[k];
+            out_proj[i + k].z   = sz[k];
+            out_proj[i + k].q   = sq[k];
+            out_proj[i + k].adc = sbad[k] ? 1u : 0u;
+        }
+    }
+#endif
+
+    for (; i < count; ++i) {
         float w = clip[i].w;
         if (w <= 1e-4f) {
             out_proj[i].x   = cx;
@@ -164,8 +214,56 @@ void vgs_vu_light_diffuse(const VgsVec4 *normals, const VgsVec4 *base_rgba,
     float ar = ambient_rgb ? ambient_rgb[0] : 0.2f;
     float ag = ambient_rgb ? ambient_rgb[1] : 0.2f;
     float ab = ambient_rgb ? ambient_rgb[2] : 0.2f;
+    uint32_t i = 0u;
 
-    for (uint32_t i = 0; i < count; ++i) {
+#if VGS_HAVE_NEON
+    float32x4_t var    = vdupq_n_f32(ar);
+    float32x4_t vag    = vdupq_n_f32(ag);
+    float32x4_t vab    = vdupq_n_f32(ab);
+    float32x4_t vzero  = vdupq_n_f32(0.0f);
+    float32x4_t vhalf  = vdupq_n_f32(0.5f);
+    float32x4_t v128   = vdupq_n_f32(128.0f);
+    float32x4_t v255   = vdupq_n_f32(255.0f);
+    float32x4_t vone   = vdupq_n_f32(1.0f);
+
+    for (; i + 4u <= count; i += 4u) {
+        float32x4x4_t n4 = vld4q_f32(&normals[i].x);
+        float32x4_t lr = var;
+        float32x4_t lg = vag;
+        float32x4_t lb = vab;
+        for (uint32_t l = 0; l < light_count; ++l) {
+            float32x4_t d = vmulq_n_f32(n4.val[0], lights[l].dir[0]);
+            d = vmlaq_n_f32(d, n4.val[1], lights[l].dir[1]);
+            d = vmlaq_n_f32(d, n4.val[2], lights[l].dir[2]);
+            d = vmaxq_f32(vzero, d);
+            lr = vmlaq_n_f32(lr, d, lights[l].color[0]);
+            lg = vmlaq_n_f32(lg, d, lights[l].color[1]);
+            lb = vmlaq_n_f32(lb, d, lights[l].color[2]);
+        }
+        float32x4_t ma = vone;
+        if (base_rgba) {
+            float32x4x4_t m4 = vld4q_f32(&base_rgba[i].x);
+            lr = vmulq_f32(lr, m4.val[0]);
+            lg = vmulq_f32(lg, m4.val[1]);
+            lb = vmulq_f32(lb, m4.val[2]);
+            ma = m4.val[3];
+        }
+        float32x4_t fr = vmaxq_f32(vzero, vminq_f32(v255, vmlaq_f32(vhalf, lr, v128)));
+        float32x4_t fg = vmaxq_f32(vzero, vminq_f32(v255, vmlaq_f32(vhalf, lg, v128)));
+        float32x4_t fb = vmaxq_f32(vzero, vminq_f32(v255, vmlaq_f32(vhalf, lb, v128)));
+        float32x4_t fa = vmaxq_f32(vzero, vminq_f32(v255, vmlaq_f32(vhalf, ma, v128)));
+
+        uint32x4_t ur = vcvtq_u32_f32(fr);
+        uint32x4_t ug = vcvtq_u32_f32(fg);
+        uint32x4_t ub = vcvtq_u32_f32(fb);
+        uint32x4_t ua = vcvtq_u32_f32(fa);
+        uint32x4_t packed = vorrq_u32(vorrq_u32(ur, vshlq_n_u32(ug, 8)),
+                                      vorrq_u32(vshlq_n_u32(ub, 16), vshlq_n_u32(ua, 24)));
+        vst1q_u8(&out_rgba[i][0], vreinterpretq_u8_u32(packed));
+    }
+#endif
+
+    for (; i < count; ++i) {
         float lr = ar, lg = ag, lb = ab;
         float nx = normals[i].x, ny = normals[i].y, nz = normals[i].z;
         for (uint32_t l = 0; l < light_count; ++l) {

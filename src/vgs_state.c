@@ -121,6 +121,7 @@ VgsResult vgs_init(const VgsDesc *desc) {
         return VGS_ERR_OUT_OF_MEMORY;
     }
 
+    vgs_vram_reset_caches();
     vgs_state_reset();
     VgsResult r = vgs_backend_init();
     if (r != VGS_OK) {
@@ -138,6 +139,7 @@ void vgs_shutdown(void) {
     if (!g_vgs.initialized) return;
     vgs_flush();
     vgs_backend_shutdown();
+    vgs_vram_reset_caches();
     free(g_vgs.batch_verts);
     free(g_vgs.vram);
     memset(&g_vgs, 0, sizeof(g_vgs));
@@ -248,16 +250,85 @@ VgsShaderTier vgs_select_shader_tier(void) {
  * Typed State Setters & Raw Register Dispatch
  * ========================================================================= */
 
+static bool prim_equal(const VgsPrim *a, const VgsPrim *b) {
+    return a->prim == b->prim && a->iip == b->iip && a->tme == b->tme &&
+           a->fge == b->fge && a->abe == b->abe && a->aa1 == b->aa1 &&
+           a->fst == b->fst && a->ctxt == b->ctxt && a->fix == b->fix;
+}
+
+static bool frame_equal(const VgsFrame *a, const VgsFrame *b) {
+    return a->fbp == b->fbp && a->fbw == b->fbw && a->psm == b->psm && a->fbmsk == b->fbmsk;
+}
+
+static bool zbuf_equal(const VgsZbuf *a, const VgsZbuf *b) {
+    return a->zbp == b->zbp && a->psm == b->psm && a->zmsk == b->zmsk;
+}
+
+static bool tex0_equal(const VgsTex0 *a, const VgsTex0 *b) {
+    return a->tbp0 == b->tbp0 && a->tbw == b->tbw && a->psm == b->psm &&
+           a->tw == b->tw && a->th == b->th && a->tcc == b->tcc && a->tfx == b->tfx &&
+           a->cbp == b->cbp && a->cpsm == b->cpsm && a->csm == b->csm &&
+           a->csa == b->csa && a->cld == b->cld;
+}
+
+static bool tex1_equal(const VgsTex1 *a, const VgsTex1 *b) {
+    return a->lcm == b->lcm && a->mxl == b->mxl && a->mmag == b->mmag &&
+           a->mmin == b->mmin && a->mtba == b->mtba && a->l == b->l && a->k == b->k;
+}
+
+static bool clamp_equal(const VgsClamp *a, const VgsClamp *b) {
+    return a->wms == b->wms && a->wmt == b->wmt &&
+           a->minu == b->minu && a->maxu == b->maxu &&
+           a->minv == b->minv && a->maxv == b->maxv;
+}
+
+static bool alpha_equal(const VgsAlpha *a, const VgsAlpha *b) {
+    return a->a == b->a && a->b == b->b && a->c == b->c && a->d == b->d && a->fix == b->fix;
+}
+
+static bool test_equal(const VgsTest *a, const VgsTest *b) {
+    return a->ate == b->ate && a->atst == b->atst && a->aref == b->aref &&
+           a->afail == b->afail && a->date == b->date && a->datm == b->datm &&
+           a->zte == b->zte && a->ztst == b->ztst;
+}
+
+static bool scissor_equal(const VgsScissor *a, const VgsScissor *b) {
+    return a->x0 == b->x0 && a->x1 == b->x1 && a->y0 == b->y0 && a->y1 == b->y1;
+}
+
+static bool xyoffset_equal(const VgsXyOffset *a, const VgsXyOffset *b) {
+    return a->ofx == b->ofx && a->ofy == b->ofy;
+}
+
+static bool texa_equal(const VgsTexa *a, const VgsTexa *b) {
+    return a->ta0 == b->ta0 && a->aem == b->aem && a->ta1 == b->ta1;
+}
+
 void vgs_set_prim(const VgsPrim *prim) {
     if (!prim) return;
-    vgs_flush();
-    g_vgs.prim_reg = *prim;
+    /* Starting a new PRIM always resets primitive assembly queue */
     g_vgs.vqueue_count = 0u;
     g_vgs.strip_parity = 0u;
+    if (prim_equal(&g_vgs.prim_reg, prim)) return;
+    /* Only attribute differences require a GPU batch flush; primitive topology
+     * expands to triangles in the CPU batch buffer. */
+    bool attrs_differ = g_vgs.prim_reg.iip  != prim->iip  ||
+                        g_vgs.prim_reg.tme  != prim->tme  ||
+                        g_vgs.prim_reg.fge  != prim->fge  ||
+                        g_vgs.prim_reg.abe  != prim->abe  ||
+                        g_vgs.prim_reg.aa1  != prim->aa1  ||
+                        g_vgs.prim_reg.fst  != prim->fst  ||
+                        g_vgs.prim_reg.ctxt != prim->ctxt ||
+                        g_vgs.prim_reg.fix  != prim->fix;
+    if (attrs_differ) {
+        vgs_flush();
+    }
+    g_vgs.prim_reg = *prim;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_prmodecont(bool use_prim_reg) {
+    if (g_vgs.prmodecont == use_prim_reg) return;
     vgs_flush();
     g_vgs.prmodecont = use_prim_reg;
     g_vgs.state_dirty = true;
@@ -265,6 +336,7 @@ void vgs_set_prmodecont(bool use_prim_reg) {
 
 void vgs_set_prmode(const VgsPrim *prmode) {
     if (!prmode) return;
+    if (prim_equal(&g_vgs.prmode_reg, prmode)) return;
     vgs_flush();
     g_vgs.prmode_reg = *prmode;
     g_vgs.state_dirty = true;
@@ -272,68 +344,90 @@ void vgs_set_prmode(const VgsPrim *prmode) {
 
 void vgs_set_frame(uint8_t ctx, const VgsFrame *frame) {
     if (!frame) return;
+    VgsFrame *cur = &g_vgs.ctx[ctx & 1u].frame;
+    if (frame_equal(cur, frame)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].frame = *frame;
+    *cur = *frame;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_zbuf(uint8_t ctx, const VgsZbuf *zbuf) {
     if (!zbuf) return;
+    VgsZbuf *cur = &g_vgs.ctx[ctx & 1u].zbuf;
+    if (zbuf_equal(cur, zbuf)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].zbuf = *zbuf;
+    *cur = *zbuf;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_tex0(uint8_t ctx, const VgsTex0 *tex0) {
     if (!tex0) return;
+    VgsTex0 clamped = *tex0;
+    if (clamped.tw > 10u) clamped.tw = 10u;
+    if (clamped.th > 10u) clamped.th = 10u;
+    VgsTex0 *cur = &g_vgs.ctx[ctx & 1u].tex0;
+    if (tex0_equal(cur, &clamped)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].tex0 = *tex0;
+    *cur = clamped;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_tex1(uint8_t ctx, const VgsTex1 *tex1) {
     if (!tex1) return;
+    VgsTex1 *cur = &g_vgs.ctx[ctx & 1u].tex1;
+    if (tex1_equal(cur, tex1)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].tex1 = *tex1;
+    *cur = *tex1;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_clamp(uint8_t ctx, const VgsClamp *clamp) {
     if (!clamp) return;
+    VgsClamp *cur = &g_vgs.ctx[ctx & 1u].clamp;
+    if (clamp_equal(cur, clamp)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].clamp = *clamp;
+    *cur = *clamp;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_alpha(uint8_t ctx, const VgsAlpha *alpha) {
     if (!alpha) return;
+    VgsAlpha *cur = &g_vgs.ctx[ctx & 1u].alpha;
+    if (alpha_equal(cur, alpha)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].alpha = *alpha;
+    *cur = *alpha;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_test(uint8_t ctx, const VgsTest *test) {
     if (!test) return;
+    VgsTest *cur = &g_vgs.ctx[ctx & 1u].test;
+    if (test_equal(cur, test)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].test = *test;
+    *cur = *test;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_scissor(uint8_t ctx, const VgsScissor *scissor) {
     if (!scissor) return;
+    VgsScissor *cur = &g_vgs.ctx[ctx & 1u].scissor;
+    if (scissor_equal(cur, scissor)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].scissor = *scissor;
+    *cur = *scissor;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_xyoffset(uint8_t ctx, const VgsXyOffset *xyoffset) {
     if (!xyoffset) return;
+    VgsXyOffset *cur = &g_vgs.ctx[ctx & 1u].xyoffset;
+    if (xyoffset_equal(cur, xyoffset)) return;
     vgs_flush();
-    g_vgs.ctx[ctx & 1u].xyoffset = *xyoffset;
+    *cur = *xyoffset;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_fogcol(uint8_t r, uint8_t g, uint8_t b) {
+    if (g_vgs.fog_r == r && g_vgs.fog_g == g && g_vgs.fog_b == b) return;
     vgs_flush();
     g_vgs.fog_r = r;
     g_vgs.fog_g = g;
@@ -343,24 +437,28 @@ void vgs_set_fogcol(uint8_t r, uint8_t g, uint8_t b) {
 
 void vgs_set_texa(const VgsTexa *texa) {
     if (!texa) return;
+    if (texa_equal(&g_vgs.texa, texa)) return;
     vgs_flush();
     g_vgs.texa = *texa;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_pabe(bool enabled) {
+    if (g_vgs.pabe == enabled) return;
     vgs_flush();
     g_vgs.pabe = enabled;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_fba(uint8_t ctx, bool fba) {
+    if (g_vgs.ctx[ctx & 1u].fba == fba) return;
     vgs_flush();
     g_vgs.ctx[ctx & 1u].fba = fba;
     g_vgs.state_dirty = true;
 }
 
 void vgs_set_colclamp(bool enabled) {
+    if (g_vgs.colclamp == enabled) return;
     vgs_flush();
     g_vgs.colclamp = enabled;
     g_vgs.state_dirty = true;

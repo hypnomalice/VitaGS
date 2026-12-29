@@ -1,15 +1,43 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Compile VitaGS Cg shaders with psp2cgc, pack into vitags_shaders.gxb, and emit src/vgs_shader_bank_data.h."""
+import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SHADERS_DIR = ROOT / "shaders"
-PACK_SCRIPT = Path(r"K:\VitaGXM\tools\vgxm_pack_bank.py")
-PSP2CGC = Path(os.environ.get("PSP2CGC", r"K:\SCE\PSP2_SDK_3.570\host_tools\bin\psp2cgc.exe"))
+
+
+def resolve_pack_script(cli_path: str) -> Path:
+    if cli_path:
+        return Path(cli_path)
+    env_val = os.environ.get("VGXM_PACK_BANK", "")
+    if env_val:
+        return Path(env_val)
+    sibling = ROOT.parent / "VitaGXM" / "tools" / "vgxm_pack_bank.py"
+    if sibling.is_file():
+        return sibling
+    vitasdk = os.environ.get("VITASDK", "")
+    if vitasdk:
+        installed = Path(vitasdk) / "arm-vita-eabi" / "lib" / "cmake" / "VitaGXM" / "vgxm_pack_bank.py"
+        if installed.is_file():
+            return installed
+    return sibling
+
+
+def resolve_psp2cgc(cli_path: str) -> Path:
+    if cli_path:
+        return Path(cli_path)
+    env_val = os.environ.get("PSP2CGC", "")
+    if env_val:
+        return Path(env_val)
+    found = shutil.which("psp2cgc") or shutil.which("psp2cgc.exe")
+    return Path(found) if found else Path("psp2cgc")
+
 
 SHADERS = [
     ("vgs_v.cg",                 "sce_vp_psp2"),
@@ -23,15 +51,26 @@ SHADERS = [
 
 
 def main() -> int:
-    if not PSP2CGC.exists():
-        print(f"ERROR: psp2cgc not found at {PSP2CGC}", file=sys.stderr)
+    ap = argparse.ArgumentParser(description="Compile VitaGS Cg shaders and pack vitags_shaders.gxb.")
+    ap.add_argument("--psp2cgc", default="", help="Path to psp2cgc binary (or set PSP2CGC env var)")
+    ap.add_argument("--pack-script", default="", help="Path to vgxm_pack_bank.py (or set VGXM_PACK_BANK env var)")
+    args = ap.parse_args()
+
+    psp2cgc = resolve_psp2cgc(args.psp2cgc)
+    pack_script = resolve_pack_script(args.pack_script)
+
+    if not psp2cgc.exists():
+        print(f"ERROR: psp2cgc not found at {psp2cgc} (pass --psp2cgc or set PSP2CGC)", file=sys.stderr)
+        return 1
+    if not pack_script.exists():
+        print(f"ERROR: vgxm_pack_bank.py not found at {pack_script} (pass --pack-script or set VGXM_PACK_BANK)", file=sys.stderr)
         return 1
 
     gxp_files = []
     for name, profile in SHADERS:
         cg_path = SHADERS_DIR / name
         gxp_path = SHADERS_DIR / (cg_path.stem + ".gxp")
-        cmd = [str(PSP2CGC), "-profile", profile, "-O3", "-o", str(gxp_path), str(cg_path)]
+        cmd = [str(psp2cgc), "-profile", profile, "-O3", "-o", str(gxp_path), str(cg_path)]
         print("Compiling", name, "->", gxp_path.name)
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.stdout.strip():
@@ -42,7 +81,7 @@ def main() -> int:
         gxp_files.append(str(gxp_path))
 
     gxb_path = SHADERS_DIR / "vitags_shaders.gxb"
-    r = subprocess.run([sys.executable, str(PACK_SCRIPT), str(gxb_path), *gxp_files],
+    r = subprocess.run([sys.executable, str(pack_script), str(gxb_path), *gxp_files],
                        capture_output=True, text=True)
     print(r.stdout.strip())
     if r.returncode != 0:
