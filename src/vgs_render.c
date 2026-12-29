@@ -60,13 +60,14 @@ typedef struct {
 } VgsPipeEntry;
 
 typedef struct {
-    bool         used;
-    uint64_t     key_lo;
-    uint64_t     key_hi;
-    uint32_t     vram_gen;
-    uint32_t     last_used;
-    uint32_t     w, h;
-    VgxmTexture *tex;
+    bool              used;
+    uint64_t          key_lo;
+    uint64_t          key_hi;
+    uint32_t          vram_gen;
+    uint32_t          last_used;
+    uint32_t          w, h;
+    VgxmTextureFormat fmt;
+    VgxmTexture      *tex;
 } VgsTexEntry;
 
 typedef struct {
@@ -542,37 +543,68 @@ static const VgxmTexture *resolve_gs_texture(const VgsContextState *c) {
         s_rt.decode_scratch_pixels = pixels;
     }
 
-    if (vgs_vram_decode_rgba8(g_vgs.vram, &c->tex0, &g_vgs.texa, s_rt.decode_scratch) != VGS_OK) {
-        return NULL;
+    const bool is_p8 = (c->tex0.psm == VGS_PSM_T8 || c->tex0.psm == VGS_PSM_T8H);
+    const bool is_p4 = (c->tex0.psm == VGS_PSM_T4 || c->tex0.psm == VGS_PSM_T4HL || c->tex0.psm == VGS_PSM_T4HH);
+    VgxmTextureFormat want_fmt = VGXM_TEX_RGBA8;
+    const void *upload_data = s_rt.decode_scratch;
+    size_t upload_bytes = (size_t)pixels * 4u;
+    uint32_t clut[256];
+    const uint32_t *pal_ptr = NULL;
+
+    if (is_p8 && w >= 8u && h >= 8u) {
+        vgs_vram_decode_clut(g_vgs.vram, &c->tex0, &g_vgs.texa, clut);
+        if (vgs_vram_decode_p8(g_vgs.vram, &c->tex0, (uint8_t *)s_rt.decode_scratch) != VGS_OK) {
+            return NULL;
+        }
+        want_fmt     = VGXM_TEX_P8_RGBA;
+        upload_bytes = (size_t)pixels;
+        pal_ptr      = clut;
+    } else if (is_p4 && w >= 8u && h >= 8u) {
+        vgs_vram_decode_clut(g_vgs.vram, &c->tex0, &g_vgs.texa, clut);
+        if (vgs_vram_decode_p4(g_vgs.vram, &c->tex0, (uint8_t *)s_rt.decode_scratch) != VGS_OK) {
+            return NULL;
+        }
+        want_fmt     = VGXM_TEX_P4_RGBA;
+        upload_bytes = (((size_t)w + 1u) / 2u) * (size_t)h;
+        pal_ptr      = clut;
+    } else {
+        if (vgs_vram_decode_rgba8(g_vgs.vram, &c->tex0, &g_vgs.texa, s_rt.decode_scratch) != VGS_OK) {
+            return NULL;
+        }
     }
 
     int slot = (match_slot >= 0) ? match_slot : lru_slot;
     VgsTexEntry *e = &s_rt.tex_cache[slot];
-    if (e->used && e->tex && e->w == w && e->h == h) {
-        vgxm_texture_update(e->tex, 0u, s_rt.decode_scratch, (size_t)pixels * 4u);
+    if (e->used && e->tex && e->w == w && e->h == h && e->fmt == want_fmt) {
+        vgxm_texture_update(e->tex, 0u, upload_data, upload_bytes);
+        if (pal_ptr) {
+            vgxm_texture_set_palette(e->tex, pal_ptr);
+        }
     } else {
         if (e->tex) vgxm_texture_destroy(e->tex);
         VgxmTextureDesc td;
         memset(&td, 0, sizeof(td));
-        td.width        = w;
-        td.height       = h;
-        td.mip_levels   = 1u;
-        td.format       = VGXM_TEX_RGBA8;
-        td.domain       = g_vgs.desc.use_lpddr_textures ? VGXM_MEM_LPDDR : VGXM_MEM_CDRAM;
-        td.swizzled     = (w >= 8u && h >= 8u);
-        td.min_filter   = min_f;
-        td.mag_filter   = mag_f;
-        td.wrap_u       = wrap_u;
-        td.wrap_v       = wrap_v;
-        td.initial_data = s_rt.decode_scratch;
-        td.initial_bytes = (size_t)pixels * 4u;
+        td.width         = w;
+        td.height        = h;
+        td.mip_levels    = 1u;
+        td.format        = want_fmt;
+        td.domain        = g_vgs.desc.use_lpddr_textures ? VGXM_MEM_LPDDR : VGXM_MEM_CDRAM;
+        td.swizzled      = (w >= 8u && h >= 8u) || (pal_ptr != NULL);
+        td.min_filter    = min_f;
+        td.mag_filter    = mag_f;
+        td.wrap_u        = wrap_u;
+        td.wrap_v        = wrap_v;
+        td.palette_rgba  = pal_ptr;
+        td.initial_data  = upload_data;
+        td.initial_bytes = upload_bytes;
         e->tex = vgxm_texture_create(&td);
         if (!e->tex) {
             e->used = false;
             return NULL;
         }
-        e->w = w;
-        e->h = h;
+        e->w   = w;
+        e->h   = h;
+        e->fmt = want_fmt;
     }
 
     vgxm_texture_set_sampler(e->tex, min_f, mag_f, wrap_u, wrap_v);

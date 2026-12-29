@@ -561,6 +561,124 @@ VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const 
     return VGS_OK;
 }
 
+VgsResult vgs_vram_decode_p8(const uint8_t *vram, const VgsTex0 *tex0, uint8_t *out_p8) {
+    if (!vram || !tex0 || !out_p8) return VGS_ERR_INVALID_ARG;
+    if (tex0->psm != VGS_PSM_T8 && tex0->psm != VGS_PSM_T8H) return VGS_ERR_UNSUPPORTED;
+
+    uint32_t tw = tex0->tw > 10u ? 10u : tex0->tw;
+    uint32_t th = tex0->th > 10u ? 10u : tex0->th;
+    uint32_t w = 1u << tw;
+    uint32_t h = 1u << th;
+
+    if (tex0->psm == VGS_PSM_T8) {
+        uint32_t stride128 = vgs_page_stride_128(tex0->tbw);
+        uint32_t bp = tex0->tbp0;
+
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint8_t *row = out_p8 + (size_t)y * w;
+            uint32_t page_y = (y >> 6) * stride128;
+            uint32_t blk_row = (y >> 4) & 3u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t xor_x = (col & 1u) ? 8u : 0u;
+            const uint8_t *col_lut = kColByte8[y & 3u];
+            const uint8_t *l0 = col_lut + xor_x;
+            const uint8_t *l1 = col_lut + (xor_x ^ 8u);
+
+            for (uint32_t bx = 0u; bx < w; bx += 16u) {
+                uint32_t page = (bx >> 7) + page_y;
+                uint32_t blk  = kBlock32[blk_row][(bx >> 4) & 7u];
+                uint32_t base = (((bp + page * 32u + blk) * 256u) + col * 64u) & (VGS_VRAM_BYTES - 1u);
+                const uint8_t *src = vram + base;
+                if (bx + 16u <= w) {
+                    for (uint32_t i = 0u; i < 8u; ++i) row[bx + i]      = src[l0[i]];
+                    for (uint32_t i = 0u; i < 8u; ++i) row[bx + 8u + i] = src[l1[i]];
+                } else {
+                    for (uint32_t i = 0u; bx + i < w; ++i) {
+                        row[bx + i] = src[col_lut[i ^ xor_x]];
+                    }
+                }
+            }
+        }
+        return VGS_OK;
+    }
+
+    for (uint32_t y = 0u; y < h; ++y) {
+        uint8_t *row = out_p8 + (size_t)y * w;
+        for (uint32_t x = 0u; x < w; ++x) {
+            row[x] = (uint8_t)(vgs_vram_read_pixel(vram, tex0->tbp0, tex0->tbw, VGS_PSM_T8H, x, y) & 0xFFu);
+        }
+    }
+    return VGS_OK;
+}
+
+VgsResult vgs_vram_decode_p4(const uint8_t *vram, const VgsTex0 *tex0, uint8_t *out_p4) {
+    if (!vram || !tex0 || !out_p4) return VGS_ERR_INVALID_ARG;
+    if (tex0->psm != VGS_PSM_T4 && tex0->psm != VGS_PSM_T4HL && tex0->psm != VGS_PSM_T4HH) {
+        return VGS_ERR_UNSUPPORTED;
+    }
+
+    uint32_t tw = tex0->tw > 10u ? 10u : tex0->tw;
+    uint32_t th = tex0->th > 10u ? 10u : tex0->th;
+    uint32_t w = 1u << tw;
+    uint32_t h = 1u << th;
+    size_t row_bytes = ((size_t)w + 1u) / 2u;
+
+    if (tex0->psm == VGS_PSM_T4) {
+        uint32_t stride128 = vgs_page_stride_128(tex0->tbw);
+        uint32_t bp = tex0->tbp0;
+
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint8_t *row = out_p4 + (size_t)y * row_bytes;
+            uint32_t page_y = (y >> 7) * stride128;
+            uint32_t blk_row = (y >> 4) & 7u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t byte_xor = (col & 1u) ? 8u : 0u;
+            const uint8_t *col_lut = kColByte8[y & 3u];
+            const uint8_t *l0 = col_lut + byte_xor;
+            const uint8_t *l1 = col_lut + (byte_xor ^ 8u);
+
+            for (uint32_t bx = 0u; bx < w; bx += 32u) {
+                uint32_t page = (bx >> 7) + page_y;
+                uint32_t blk  = kBlock16[blk_row][(bx >> 5) & 3u];
+                uint32_t base = (((bp + page * 32u + blk) * 256u) + col * 64u) & (VGS_VRAM_BYTES - 1u);
+                const uint8_t *src = vram + base;
+                if (bx + 32u <= w) {
+                    /* PS2 T4 byte order (low nibble = even x, high nibble = odd x) matches SGX543 P4 */
+                    for (uint32_t i = 0u; i < 8u; ++i) row[(bx >> 1) + i]      = src[l0[i]];
+                    for (uint32_t i = 0u; i < 8u; ++i) row[(bx >> 1) + 8u + i] = src[l1[i]];
+                } else {
+                    for (uint32_t x = 0u; bx + x < w; x += 2u) {
+                        uint32_t cx0 = x ^ (byte_xor << 1);
+                        uint8_t b0 = src[col_lut[cx0 >> 1]];
+                        uint8_t n0 = (uint8_t)((cx0 & 1u) ? (b0 >> 4) : (b0 & 0x0Fu));
+                        uint8_t n1 = 0u;
+                        if (bx + x + 1u < w) {
+                            uint32_t cx1 = (x + 1u) ^ (byte_xor << 1);
+                            uint8_t b1 = src[col_lut[cx1 >> 1]];
+                            n1 = (uint8_t)((cx1 & 1u) ? (b1 >> 4) : (b1 & 0x0Fu));
+                        }
+                        row[(bx + x) >> 1] = (uint8_t)(n0 | (n1 << 4));
+                    }
+                }
+            }
+        }
+        return VGS_OK;
+    }
+
+    for (uint32_t y = 0u; y < h; ++y) {
+        uint8_t *row = out_p4 + (size_t)y * row_bytes;
+        for (uint32_t x = 0u; x < w; x += 2u) {
+            uint8_t n0 = (uint8_t)(vgs_vram_read_pixel(vram, tex0->tbp0, tex0->tbw, tex0->psm, x, y) & 0x0Fu);
+            uint8_t n1 = 0u;
+            if (x + 1u < w) {
+                n1 = (uint8_t)(vgs_vram_read_pixel(vram, tex0->tbp0, tex0->tbw, tex0->psm, x + 1u, y) & 0x0Fu);
+            }
+            row[x >> 1] = (uint8_t)(n0 | (n1 << 4));
+        }
+    }
+    return VGS_OK;
+}
+
 /* =========================================================================
  * HWREG Streaming Upload Helper (HOST -> LOCAL via BITBLTBUF/TRXPOS/TRXREG)
  * ========================================================================= */

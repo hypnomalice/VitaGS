@@ -65,6 +65,19 @@ void vgs_vram_decode_clut(const uint8_t *vram, const VgsTex0 *tex0, const VgsTex
 VgsResult vgs_vram_decode_rgba8(const uint8_t *vram, const VgsTex0 *tex0, const VgsTexa *texa,
                                 uint32_t *out_rgba);
 
+/**
+ * Decode an 8-bit paletted GS texture (VGS_PSM_T8 or VGS_PSM_T8H) into raw linear 8-bit indices
+ * (`(1u << tex0->tw) * (1u << tex0->th)` bytes) for native SGX543 `VGXM_TEX_P8_RGBA` (4x CDRAM savings).
+ */
+VgsResult vgs_vram_decode_p8(const uint8_t *vram, const VgsTex0 *tex0, uint8_t *out_p8);
+
+/**
+ * Decode a 4-bit paletted GS texture (VGS_PSM_T4, VGS_PSM_T4HL, or VGS_PSM_T4HH) into packed
+ * SGX543 linear 4-bit indices (`(((1u << tex0->tw) + 1u) / 2u) * (1u << tex0->th)` bytes,
+ * low nibble = even x, high nibble = odd x) for native `VGXM_TEX_P4_RGBA` (8x CDRAM savings).
+ */
+VgsResult vgs_vram_decode_p4(const uint8_t *vram, const VgsTex0 *tex0, uint8_t *out_p4);
+
 #ifdef __cplusplus
 }
 #endif

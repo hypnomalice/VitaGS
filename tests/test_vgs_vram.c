@@ -136,6 +136,38 @@ static void test_csm1_clut_and_decode(void) {
     assert(decoded[23] == pal_in[15]);
     assert(decoded[24] == pal_in[24]);
 
+    /* Verify native P8 decode matches RGBA8 decode through CLUT */
+    uint32_t clut256[256];
+    uint8_t p8_out[256];
+    vgs_vram_decode_clut(vram, &tex0, &texa, clut256);
+    assert(vgs_vram_decode_p8(vram, &tex0, p8_out) == VGS_OK);
+    for (uint32_t i = 0; i < 256u; ++i) {
+        assert(clut256[p8_out[i]] == decoded[i]);
+    }
+
+    /* Verify native P4 decode on 32x16 T4 image matches RGBA8 decode through CLUT */
+    uint8_t t4_raw[32 * 16 / 2];
+    for (uint32_t i = 0; i < sizeof(t4_raw); ++i) {
+        t4_raw[i] = (uint8_t)(((i * 3u) & 0x0Fu) | ((((i * 7u) + 1u) & 0x0Fu) << 4));
+    }
+    assert(vgs_vram_upload_rect(vram, 128u, 1u, VGS_PSM_T4, 0u, 0u, 32u, 16u,
+                                t4_raw, sizeof(t4_raw)) == VGS_OK);
+    VgsTex0 tex4 = tex0;
+    tex4.tbp0 = 128u;
+    tex4.psm  = VGS_PSM_T4;
+    tex4.tw   = 5u; /* 32 */
+    tex4.th   = 4u; /* 16 */
+    uint32_t dec4[32 * 16];
+    uint8_t p4_out[32 * 16 / 2];
+    uint32_t clut16[256];
+    vgs_vram_decode_clut(vram, &tex4, &texa, clut16);
+    assert(vgs_vram_decode_rgba8(vram, &tex4, &texa, dec4) == VGS_OK);
+    assert(vgs_vram_decode_p4(vram, &tex4, p4_out) == VGS_OK);
+    for (uint32_t i = 0; i < 32u * 16u; ++i) {
+        uint8_t nib = (uint8_t)((p4_out[i >> 1] >> ((i & 1u) * 4u)) & 0x0Fu);
+        assert(clut16[nib] == dec4[i]);
+    }
+
     /* Verify TEXA AEM expansion on CT16 */
     uint16_t ct16_px[4] = {
         0x0000u, /* Black A=0 -> AEM makes alpha 0 even if TA0=0x40 */
