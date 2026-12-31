@@ -8,7 +8,7 @@ if(NOT VITAGS_HOST_ONLY AND DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain file")
 endif()
 
-project(VitaGS VERSION 1.0.0 LANGUAGES C)
+project(VitaGS VERSION 1.0.1 LANGUAGES C)
 
 if(NOT VITAGS_HOST_ONLY AND NOT VITA)
     message(FATAL_ERROR "VitaGS requires the PS Vita (VitaSDK) toolchain (or pass -DVITAGS_HOST_ONLY=ON for host unit tests)")
@@ -57,7 +57,7 @@ if(VITAGS_HOST_ONLY)
     target_link_libraries(VitaGS PUBLIC m)
 else()
     target_compile_options(VitaGS PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
+        -Wall -Wextra -Werror -Wno-unused-parameter
         -ffunction-sections -fdata-sections
         -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon
         -fomit-frame-pointer -fno-math-errno -fno-trapping-math

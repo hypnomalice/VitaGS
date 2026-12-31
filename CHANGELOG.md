@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.1
+- Enable `-Werror` on VitaSDK builds and fix GCC 15 `vita-elf-create` segment-overlap in `01_gs_selftest` via `-ffunction-sections -fdata-sections -Wl,--gc-sections`.
+
 ## 1.0.0 — Initial Release
 - Complete PS2 GS dual-context (`CONTEXT_1` / `CONTEXT_2`) register state machine and raw 64-bit register dispatch.
 - PS2 GIF packet parser (`PACKED`, `REGLIST`, `IMAGE`) with `A+D`, `ADC` kick suppression, and primitive triangulation (`POINT`, `LINE`, `LINESTRIP`, `TRIANGLE`, `TRISTRIP`, `TRIFAN`, `SPRITE`).

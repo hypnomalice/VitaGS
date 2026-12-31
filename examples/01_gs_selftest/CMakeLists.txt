@@ -3,6 +3,8 @@ cmake_minimum_required(VERSION 3.16)
 include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 add_executable(VitaGS_SelfTest main.c)
+target_compile_options(VitaGS_SelfTest PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(VitaGS_SelfTest PRIVATE -Wl,--gc-sections)
 target_link_libraries(VitaGS_SelfTest PRIVATE
     VitaGS::VitaGS
     SceCtrl_stub
